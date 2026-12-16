@@ -1,0 +1,12 @@
+get UI
+get Draw
+
+window = UI.window("Nova drawing overlay", 480, 360, {"decorations": false, "always_on_top": true, "transparent": true})
+canvas = UI.canvas(window, 420, 280)
+
+Draw.rectangle(canvas, "red", 20, 20, 140, 90)
+Draw.circle(canvas, "#3578e5", 250, 90, 45)
+Draw.line(canvas, "black", 20, 160, 360, 220, 4)
+
+UI.show(window)
+stop

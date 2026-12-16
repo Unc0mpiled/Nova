@@ -1,0 +1,14 @@
+get Windows
+
+# Windows.Memory allocations belong to this Nova process and are opaque handles.
+allocation = Windows.Memory.allocate(4096)
+print("Allocated bytes:", allocation["size"])
+Windows.Memory.free(allocation)
+
+# DLL handles stay in this process. Export inspection is supported; calling
+# exports is intentionally unavailable until Nova has typed FFI signatures.
+library = Windows.Library.load("kernel32.dll")
+print("GetCurrentProcessId exists:", Windows.Library.has_export(library, "GetCurrentProcessId"))
+Windows.Library.unload(library)
+
+stop

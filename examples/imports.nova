@@ -1,0 +1,5 @@
+get examples_modules.math_utils
+from examples_modules.math_utils get square as sq, label
+
+print(math_utils.square(5), sq(3), label)
+stop

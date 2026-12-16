@@ -1,0 +1,5 @@
+get UI
+
+UI.open_url("https://google.com")
+
+stop

@@ -1,0 +1,26 @@
+get Collections
+
+numbers = [10, 20, 30]
+
+numbers = Collections.append(numbers, 40)
+numbers = Collections.insert(numbers, 1, 15)
+
+print(numbers)
+print(Collections.first(numbers))
+print(Collections.last(numbers))
+print(Collections.index_of(numbers, 30))
+
+numbers = Collections.remove_at(numbers, 0)
+numbers = Collections.reverse(numbers)
+
+print(numbers)
+
+config = {
+    "name": "Nova",
+    "version": 1
+}
+
+print(Collections.get(config, "name"))
+print(Collections.get(config, "missing", "default"))
+
+stop

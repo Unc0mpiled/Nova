@@ -1,0 +1,10 @@
+get Memory
+
+buffer = Memory.allocate(16)
+Memory.write_int32(buffer, 0, 12345)
+value = Memory.read_int32(buffer, 0)
+info = Memory.get_info(buffer)
+stats = Memory.get_stats()
+print(value, info.size, stats.allocated)
+Memory.free(buffer)
+stop

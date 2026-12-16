@@ -1,0 +1,6 @@
+label = "nested Nova module"
+
+function square(number):
+    return number * number
+
+stop
