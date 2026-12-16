@@ -9,6 +9,7 @@ Windows.Memory.free(allocation)
 # exports is intentionally unavailable until Nova has typed FFI signatures.
 library = Windows.Library.load("kernel32.dll")
 print("GetCurrentProcessId exists:", Windows.Library.has_export(library, "GetCurrentProcessId"))
+print("GetCurrentProcessId export:", Windows.Library.export_info(library, "GetCurrentProcessId"))
 Windows.Library.unload(library)
 
 stop

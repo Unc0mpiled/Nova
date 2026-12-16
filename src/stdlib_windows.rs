@@ -9,6 +9,13 @@ use std::sync::{Mutex, OnceLock};
 unsafe extern "system" {
     fn GetCurrentProcessId() -> u32;
     fn GetCurrentThreadId() -> u32;
+    fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+    fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+    fn IsWow64Process(process: *mut c_void, wow64: *mut i32) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetModuleFileNameW(module: *mut c_void, filename: *mut u16, size: u32) -> u32;
     fn GetNativeSystemInfo(info: *mut SystemInfo);
     fn GetVersion() -> u32;
@@ -23,6 +30,24 @@ unsafe extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     fn FreeLibrary(module: *mut c_void) -> i32;
+}
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const INVALID_HANDLE_VALUE: isize = -1;
+
+#[repr(C)]
+struct ProcessEntry32W {
+    size: u32,
+    usage: u32,
+    process_id: u32,
+    default_heap_id: usize,
+    module_id: u32,
+    threads: u32,
+    parent_process_id: u32,
+    base_priority: i32,
+    flags: u32,
+    executable: [u16; 260],
 }
 
 #[repr(C)]
@@ -81,6 +106,159 @@ fn win_error(label: &str) -> String {
     })
 }
 
+struct Snapshot(*mut c_void);
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 as isize != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn native_architecture() -> Result<&'static str, String> {
+    let mut info = std::mem::MaybeUninit::<SystemInfo>::uninit();
+    unsafe {
+        GetNativeSystemInfo(info.as_mut_ptr());
+    }
+    let info = unsafe { info.assume_init() };
+    match info.processor_architecture {
+        0 => Ok("x86"),
+        5 => Ok("ARM"),
+        9 => Ok("x86_64"),
+        12 => Ok("ARM64"),
+        value => Err(format!("Unknown Windows processor architecture {}.", value)),
+    }
+}
+
+fn process_architecture(pid: u32) -> Result<String, String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(format!(
+            "Process architecture query denied or unavailable (Windows error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    type IsWow64Process2Fn = unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+    let module = unsafe { GetModuleHandleW(wide("kernel32.dll").as_ptr()) };
+    let function = if module.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { GetProcAddress(module, b"IsWow64Process2\0".as_ptr().cast()) }
+    };
+    let result = if !function.is_null() {
+        let is_wow64_process2: IsWow64Process2Fn = unsafe { std::mem::transmute(function) };
+        let mut process_machine = 0u16;
+        let mut native_machine = 0u16;
+        if unsafe { is_wow64_process2(process, &mut process_machine, &mut native_machine) } == 0 {
+            Err(format!(
+                "IsWow64Process2 failed with Windows error {}.",
+                unsafe { GetLastError() }
+            ))
+        } else {
+            let machine = if process_machine == 0 {
+                native_machine
+            } else {
+                process_machine
+            };
+            machine_architecture(machine)
+        }
+    } else {
+        let mut wow64 = 0;
+        if unsafe { IsWow64Process(process, &mut wow64) } == 0 {
+            Err(format!(
+                "IsWow64Process failed with Windows error {}.",
+                unsafe { GetLastError() }
+            ))
+        } else if wow64 != 0 {
+            Ok("x86".into())
+        } else {
+            native_architecture().map(str::to_string)
+        }
+    };
+    unsafe {
+        CloseHandle(process);
+    }
+    result
+}
+
+fn machine_architecture(machine: u16) -> Result<String, String> {
+    match machine {
+        0x014c => Ok("x86".into()),
+        0x01c0 | 0x01c2 | 0x01c4 => Ok("ARM".into()),
+        0x8664 => Ok("x86_64".into()),
+        0xaa64 | 0xa641 => Ok("ARM64".into()),
+        value => Err(format!(
+            "Unknown Windows process machine architecture 0x{:04x}.",
+            value
+        )),
+    }
+}
+
+fn process_entries() -> Result<Vec<(u32, String)>, String> {
+    let snapshot = Snapshot(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if snapshot.0.is_null() || snapshot.0 as isize == INVALID_HANDLE_VALUE {
+        return Err(win_error("Windows.Process.list"));
+    }
+    let mut entry = ProcessEntry32W {
+        size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        usage: 0,
+        process_id: 0,
+        default_heap_id: 0,
+        module_id: 0,
+        threads: 0,
+        parent_process_id: 0,
+        base_priority: 0,
+        flags: 0,
+        executable: [0; 260],
+    };
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
+        return Err(win_error("Windows.Process.list / Process32FirstW"));
+    }
+    let mut entries = Vec::new();
+    loop {
+        let end = entry
+            .executable
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.executable.len());
+        entries.push((
+            entry.process_id,
+            String::from_utf16_lossy(&entry.executable[..end]),
+        ));
+        entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            let code = unsafe { GetLastError() };
+            if code != 18 {
+                return Err(format!(
+                    "Windows.Process.list / Process32NextW failed with Windows error {}.",
+                    code
+                ));
+            }
+            break;
+        }
+    }
+    entries.sort_by_key(|(pid, _)| *pid);
+    Ok(entries)
+}
+
+fn process_value(pid: u32, name: String) -> Value {
+    match process_architecture(pid) {
+        Ok(architecture) => Value::Dictionary(vec![
+            ("pid".into(), Value::Int(pid as i64)),
+            ("name".into(), Value::String(name)),
+            ("architecture".into(), Value::String(architecture)),
+        ]),
+        Err(error) => Value::Dictionary(vec![
+            ("pid".into(), Value::Int(pid as i64)),
+            ("name".into(), Value::String(name)),
+            ("architecture".into(), Value::None),
+            ("architecture_error".into(), Value::String(error)),
+        ]),
+    }
+}
+
 pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
     match (module, name) {
         ("Windows.Process", "current_id") => {
@@ -114,11 +292,52 @@ pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
         }
         ("Windows.Process", "list") => {
             arity("Windows.Process.list", args, 0)?;
-            Err("Windows.Process.list requires the Toolhelp snapshot backend, which is not included in this initial release.".into())
+            Ok(Value::List(
+                process_entries()?
+                    .into_iter()
+                    .map(|(pid, name)| process_value(pid, name))
+                    .collect(),
+            ))
+        }
+        ("Windows.Process", "find" | "find_all") => {
+            arity(&format!("Windows.Process.{}", name), args, 1)?;
+            let Value::String(wanted) = &args[0] else {
+                return Err(format!(
+                    "Windows.Process.{} expects an executable name as String.",
+                    name
+                ));
+            };
+            if wanted.trim().is_empty() {
+                return Err(format!(
+                    "Windows.Process.{} executable name cannot be empty.",
+                    name
+                ));
+            }
+            let matches = process_entries()?
+                .into_iter()
+                .filter(|(_, exe)| exe.eq_ignore_ascii_case(wanted.trim()))
+                .map(|(pid, exe)| process_value(pid, exe))
+                .collect::<Vec<_>>();
+            if name == "find_all" {
+                Ok(Value::List(matches))
+            } else {
+                Ok(matches.into_iter().next().unwrap_or(Value::None))
+            }
         }
         ("Windows.Process", "info") => {
             arity("Windows.Process.info", args, 1)?;
-            Err("Windows.Process.info is not yet implemented; access remains governed by Windows permissions.".into())
+            let Value::Int(pid) = args[0] else {
+                return Err("Windows.Process.info expects a positive process ID as Int.".into());
+            };
+            let pid = u32::try_from(pid)
+                .ok()
+                .filter(|pid| *pid > 0)
+                .ok_or("Windows.Process.info expects a positive process ID as Int.")?;
+            Ok(process_entries()?
+                .into_iter()
+                .find(|(candidate, _)| *candidate == pid)
+                .map(|(pid, name)| process_value(pid, name))
+                .unwrap_or(Value::None))
         }
         ("Windows.Thread", "current_id") => {
             arity("Windows.Thread.current_id", args, 0)?;
@@ -126,21 +345,7 @@ pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
         }
         ("Windows.System", "architecture") => {
             arity("Windows.System.architecture", args, 0)?;
-            let mut info = std::mem::MaybeUninit::<SystemInfo>::uninit();
-            unsafe {
-                GetNativeSystemInfo(info.as_mut_ptr());
-            }
-            let info = unsafe { info.assume_init() };
-            Ok(Value::String(
-                match info.processor_architecture {
-                    0 => "x86",
-                    5 => "ARM",
-                    9 => "x86_64",
-                    12 => "ARM64",
-                    x => return Err(format!("Unknown Windows processor architecture {}.", x)),
-                }
-                .into(),
-            ))
+            Ok(Value::String(native_architecture()?.into()))
         }
         ("Windows.System", "processor_count") => {
             arity("Windows.System.processor_count", args, 0)?;
@@ -225,15 +430,15 @@ pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
             if path.trim().is_empty() {
                 return Err("Windows.Library.load path cannot be empty.".into());
             }
+            let mut registry = libraries()
+                .lock()
+                .map_err(|_| "Windows library registry is unavailable.")?;
             let dll = unsafe { LoadLibraryW(wide(path).as_ptr()) };
             if dll.is_null() {
                 return Err(win_error("Windows.Library.load"));
             }
             let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-            libraries()
-                .lock()
-                .map_err(|_| "Windows library registry is unavailable.")?
-                .insert(id, dll as usize);
+            registry.insert(id, dll as usize);
             Ok(Value::Int(id as i64))
         }
         ("Windows.Library", "has_export") => {
@@ -263,6 +468,40 @@ pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
                 !unsafe { GetProcAddress(dll, export.as_ptr()) }.is_null(),
             ))
         }
+        ("Windows.Library", "export_info") => {
+            arity("Windows.Library.export_info", args, 2)?;
+            let Value::Int(id) = args[0] else {
+                return Err(
+                    "Windows.Library.export_info expects a library handle as its first argument."
+                        .into(),
+                );
+            };
+            let Value::String(symbol) = &args[1] else {
+                return Err("Windows.Library.export_info expects an export name as String.".into());
+            };
+            if symbol.is_empty() || symbol.as_bytes().contains(&0) {
+                return Err("Windows.Library.export_info export name must be non-empty and contain no NUL byte.".into());
+            }
+            let lock = libraries()
+                .lock()
+                .map_err(|_| "Windows library registry is unavailable.")?;
+            let dll = *lock
+                .get(&(id as u64))
+                .ok_or("Windows.Library.export_info received an unknown library handle.")?
+                as *mut c_void;
+            let export = std::ffi::CString::new(symbol.as_str())
+                .map_err(|_| "Windows.Library.export_info export name contains a NUL byte.")?;
+            let address = unsafe { GetProcAddress(dll, export.as_ptr()) };
+            if address.is_null() {
+                return Ok(Value::None);
+            }
+            let address = i64::try_from(address as usize)
+                .map_err(|_| "Windows export address is outside Nova's Int range.")?;
+            Ok(Value::Dictionary(vec![
+                ("name".into(), Value::String(symbol.clone())),
+                ("address".into(), Value::Int(address)),
+            ]))
+        }
         ("Windows.Library", "unload") => {
             arity("Windows.Library.unload", args, 1)?;
             let Value::Int(id) = &args[0] else {
@@ -274,6 +513,10 @@ pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
                 .remove(&(*id as u64))
                 .ok_or("Windows.Library.unload received an unknown library handle.")?;
             if unsafe { FreeLibrary(dll as *mut c_void) } == 0 {
+                libraries()
+                    .lock()
+                    .map_err(|_| "Windows library registry is unavailable.")?
+                    .insert(*id as u64, dll);
                 return Err(win_error("Windows.Library.unload"));
             }
             Ok(Value::None)

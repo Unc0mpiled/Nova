@@ -309,7 +309,14 @@ fn windows_module() -> HashMap<String, Value> {
     for (namespace, functions) in [
         (
             "Process",
-            &["current_id", "current_name", "list", "info"][..],
+            &[
+                "current_id",
+                "current_name",
+                "list",
+                "find",
+                "find_all",
+                "info",
+            ][..],
         ),
         ("Thread", &["current_id"][..]),
         (
@@ -317,7 +324,10 @@ fn windows_module() -> HashMap<String, Value> {
             &["version", "architecture", "processor_count"][..],
         ),
         ("Memory", &["allocate", "free", "info"][..]),
-        ("Library", &["load", "has_export", "unload"][..]),
+        (
+            "Library",
+            &["load", "has_export", "export_info", "unload"][..],
+        ),
     ] {
         let exports = functions
             .iter()

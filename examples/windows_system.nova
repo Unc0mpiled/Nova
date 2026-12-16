@@ -2,12 +2,15 @@ get Windows
 
 process_id = Windows.Process.current_id()
 process_name = Windows.Process.current_name()
+current_process = Windows.Process.find(process_name)
 thread_id = Windows.Thread.current_id()
 architecture = Windows.System.architecture()
 processor_count = Windows.System.processor_count()
 system_info = Windows.Memory.info()
 
 print("Process:", process_name, process_id)
+if current_process != None:
+    print("Detected architecture:", current_process.architecture)
 print("Thread:", thread_id)
 print("Architecture:", architecture)
 print("Processors:", processor_count)

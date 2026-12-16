@@ -742,6 +742,110 @@ fn windows_module_is_registered_as_nested_namespaces() {
     assert!(!module.contains_key("Files"));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_process_list_find_and_info_include_current_process() {
+    let pid = std::process::id() as i64;
+    let name = call_with("Windows.Process", "current_name", &[]).unwrap();
+    let Value::String(name) = name else {
+        panic!("current process name should be a String");
+    };
+    let info = call_with("Windows.Process", "info", &[Value::Int(pid)]).unwrap();
+    let Value::Dictionary(fields) = info else {
+        panic!("current process info should be a dictionary");
+    };
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("pid") && v == &Value::Int(pid))
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("name") && v == &Value::from(name.clone()))
+    );
+    assert!(fields.iter().any(|(k, v)| k == &Value::from("architecture")
+        && (matches!(v, Value::String(_)) || matches!(v, Value::None))));
+
+    if fields
+        .iter()
+        .any(|(k, v)| k == &Value::from("architecture") && matches!(v, Value::None))
+    {
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| k == &Value::from("architecture_error")
+                    && matches!(v, Value::String(_)))
+        );
+    }
+
+    let found = call_with(
+        "Windows.Process",
+        "find",
+        &[Value::from(name.to_ascii_lowercase())],
+    )
+    .unwrap();
+    assert!(matches!(found, Value::Dictionary(_)));
+    let found_all = call_with("Windows.Process", "find_all", &[Value::from(name)]).unwrap();
+    assert!(matches!(found_all, Value::List(processes) if !processes.is_empty()));
+    let missing = call_with(
+        "Windows.Process",
+        "find",
+        &[Value::from("nova-missing-process-82931.exe")],
+    )
+    .unwrap();
+    assert_eq!(missing, Value::None);
+    let list = call_with("Windows.Process", "list", &[]).unwrap();
+    assert!(
+        matches!(list, Value::List(processes) if processes.iter().any(|p| matches!(p, Value::Dictionary(fields) if fields.iter().any(|(k, v)| k == &Value::from("pid") && v == &Value::Int(pid)))))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_library_exports_are_inspectable_and_handles_unload() {
+    let handle = call_with("Windows.Library", "load", &[Value::from("kernel32.dll")]).unwrap();
+    let info = call_with(
+        "Windows.Library",
+        "export_info",
+        &[handle.clone(), Value::from("GetCurrentProcessId")],
+    )
+    .unwrap();
+    assert!(
+        matches!(info, Value::Dictionary(fields) if fields.iter().any(|(k, v)| k == &Value::from("name") && v == &Value::from("GetCurrentProcessId")) && fields.iter().any(|(k, v)| k == &Value::from("address") && matches!(v, Value::Int(address) if *address > 0)))
+    );
+    assert_eq!(
+        call_with(
+            "Windows.Library",
+            "export_info",
+            &[handle.clone(), Value::from("NovaMissingExport")]
+        )
+        .unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        call_with(
+            "Windows.Library",
+            "has_export",
+            &[handle.clone(), Value::from("GetCurrentProcessId")]
+        )
+        .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        call_with("Windows.Library", "unload", &[handle.clone()]).unwrap(),
+        Value::None
+    );
+    assert!(
+        call_with(
+            "Windows.Library",
+            "has_export",
+            &[handle, Value::from("GetCurrentProcessId")]
+        )
+        .is_err()
+    );
+}
+
 #[cfg(not(windows))]
 #[test]
 fn windows_api_reports_platform_limitation_on_non_windows_hosts() {
