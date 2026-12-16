@@ -299,14 +299,6 @@ pub fn builtin_modules() -> HashMap<String, HashMap<String, Value>> {
         ),
     );
 
-    modules.insert(
-        "Backend".into(),
-        module_functions(
-            "Backend",
-            &["start", "call", "get", "set", "is_running", "pid", "stop"],
-        ),
-    );
-
     modules.insert("Windows".into(), windows_module());
 
     modules
@@ -363,7 +355,6 @@ pub fn call(function: &NativeFunction, arguments: &[Value]) -> Result<Value, Str
         "Memory" => stdlib_memory::call(&function.name, arguments),
         "Automation" => stdlib_automation::call(&function.name, arguments),
         "Draw" => stdlib_draw::call(&function.name, arguments),
-        "Backend" => Err("Backend functions require the owning VM runtime.".into()),
         "Windows.Process" | "Windows.Thread" | "Windows.System" | "Windows.Memory"
         | "Windows.Library" => {
             #[cfg(windows)]

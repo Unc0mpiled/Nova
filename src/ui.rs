@@ -1391,8 +1391,7 @@ fn value_to_json(value: &Value) -> Result<JsonValue, String> {
         }
         Value::ModuleReference(_)
         | Value::MemoryHandle(_)
-        | Value::ProcessHandle(_)
-        | Value::BackendHandle(_) => {
+        | Value::ProcessHandle(_) => {
             Err("Module and memory handles cannot cross the UI bridge.".into())
         }
         Value::UiWindow(_) | Value::UiComponent(_) => {

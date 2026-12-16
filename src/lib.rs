@@ -1,5 +1,4 @@
 pub mod ast;
-pub mod backend;
 pub mod bytecode;
 pub mod compiler;
 pub mod lexer;

@@ -259,7 +259,6 @@ fn builtin_registry_exposes_each_implemented_module_and_export() {
         "String",
         "Collections",
         "UI",
-        "Backend",
         "Files",
         "Directories",
         "Paths",

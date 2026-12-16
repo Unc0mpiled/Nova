@@ -13,7 +13,6 @@ pub enum Value {
     ModuleReference(String),
     MemoryHandle(u64),
     ProcessHandle(u64),
-    BackendHandle(u64),
     UiWindow(u64),
     UiComponent(u64),
     None,
@@ -48,7 +47,6 @@ impl Value {
             Value::ModuleReference(_) => "Module",
             Value::MemoryHandle(_) => "MemoryHandle",
             Value::ProcessHandle(_) => "ProcessHandle",
-            Value::BackendHandle(_) => "BackendHandle",
             Value::UiWindow(_) => "Window",
             Value::UiComponent(_) => "Component",
             Value::None => "None",
@@ -119,7 +117,6 @@ impl Value {
             Value::ModuleReference(_) => Err("Cannot convert Module to Int".to_string()),
             Value::MemoryHandle(_) => Err("Cannot convert MemoryHandle to Int".to_string()),
             Value::ProcessHandle(_) => Err("Cannot convert ProcessHandle to Int".to_string()),
-            Value::BackendHandle(_) => Err("Cannot convert BackendHandle to Int".to_string()),
             Value::UiWindow(_) | Value::UiComponent(_) => {
                 Err("Cannot convert UI handle to Int".to_string())
             }
@@ -150,7 +147,6 @@ impl Value {
             Value::ModuleReference(_) => Err("Cannot convert Module to Float".to_string()),
             Value::MemoryHandle(_) => Err("Cannot convert MemoryHandle to Float".to_string()),
             Value::ProcessHandle(_) => Err("Cannot convert ProcessHandle to Float".to_string()),
-            Value::BackendHandle(_) => Err("Cannot convert BackendHandle to Float".to_string()),
             Value::UiWindow(_) | Value::UiComponent(_) => {
                 Err("Cannot convert UI handle to Float".to_string())
             }
@@ -171,7 +167,6 @@ impl Value {
             | Value::ModuleReference(_)
             | Value::MemoryHandle(_)
             | Value::ProcessHandle(_)
-            | Value::BackendHandle(_)
             | Value::UiWindow(_)
             | Value::UiComponent(_) => self.to_string(),
             Value::None => "none".to_string(),
@@ -192,7 +187,6 @@ impl Value {
             | Value::ModuleReference(_)
             | Value::MemoryHandle(_)
             | Value::ProcessHandle(_) => Ok(true),
-            Value::BackendHandle(_) => Ok(true),
             Value::UiWindow(_) | Value::UiComponent(_) => Ok(true),
             Value::None => Ok(false),
         }
@@ -233,7 +227,6 @@ impl fmt::Display for Value {
             Value::ModuleReference(module) => write!(f, "<module {}>", module),
             Value::MemoryHandle(id) => write!(f, "<memory handle {}>", id),
             Value::ProcessHandle(id) => write!(f, "<process handle {}>", id),
-            Value::BackendHandle(id) => write!(f, "<backend handle {}>", id),
             Value::UiWindow(id) => write!(f, "<UI window {}>", id),
             Value::UiComponent(id) => write!(f, "<UI component {}>", id),
             Value::None => write!(f, "none"),
@@ -273,7 +266,6 @@ impl PartialEq for Value {
             (Value::ModuleReference(a), Value::ModuleReference(b)) => a == b,
             (Value::MemoryHandle(a), Value::MemoryHandle(b)) => a == b,
             (Value::ProcessHandle(a), Value::ProcessHandle(b)) => a == b,
-            (Value::BackendHandle(a), Value::BackendHandle(b)) => a == b,
             (Value::UiWindow(a), Value::UiWindow(b)) => a == b,
             (Value::UiComponent(a), Value::UiComponent(b)) => a == b,
             (Value::None, Value::None) => true,

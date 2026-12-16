@@ -1,9 +1,0 @@
-get Backend
-backend = Backend.start("python", ["examples/backend/python_backend.py"])
-first, second = Backend.call(backend, "get_pair")
-data = Backend.call(backend, "describe", [first, second])
-volume = Backend.get(backend, "volume")
-Backend.set(backend, "volume", 80)
-print(first, second, data, volume, Backend.get(backend, "volume"))
-Backend.stop(backend)
-stop

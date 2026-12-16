@@ -108,7 +108,6 @@ pub struct Vm {
     output: Vec<String>,
     modules: HashMap<String, HashMap<String, Value>>,
     ui: UiRuntime,
-    backend: crate::backend::Runtime,
     halted: bool,
     current_file: Option<PathBuf>,
     project_root: Option<PathBuf>,
@@ -144,7 +143,6 @@ impl Vm {
             output: Vec::new(),
             modules: crate::stdlib::builtin_modules(),
             ui: UiRuntime::new(),
-            backend: crate::backend::Runtime::new(project_root.clone()),
             halted: false,
             current_file: path,
             project_root,
@@ -976,10 +974,6 @@ impl Vm {
                 } else if native.module == "Draw" {
                     self.ui
                         .draw_call(&native.name, &arguments)
-                        .map_err(VmError::new)?
-                } else if native.module == "Backend" {
-                    self.backend
-                        .call(&native.name, &arguments)
                         .map_err(VmError::new)?
                 } else {
                     crate::stdlib::call(&native, &arguments).map_err(VmError::new)?

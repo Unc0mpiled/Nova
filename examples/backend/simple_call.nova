@@ -1,6 +1,0 @@
-get Backend
-backend = Backend.start("python", ["examples/backend/python_backend.py"])
-answer = Backend.call(backend, "add", 10, 20)
-print(answer)
-Backend.stop(backend)
-stop

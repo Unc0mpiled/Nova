@@ -43,14 +43,12 @@ program must end with exactly one top-level `stop` statement.
 - Built-in `Math`, `Time`, `String`, and `Collections` modules imported with
   Nova's `get` syntax.
 - A built-in `UI` module for experimental Windows desktop applications.
-- A process-based `Backend` module for JSONL communication with external programs.
 - Source modules with nested paths, selective imports, aliases, caching, and
   circular-import diagnostics.
 
 See [the syntax reference](docs/syntax.md),
 [language specification](docs/language_specification.md), and
 [standard library reference](docs/standard_library.md).
-See [Backend integration and examples](examples/backend/README.md) for the JSONL protocol, API, and C++/Python samples.
 
 ## Supported systems and UI requirement
 
