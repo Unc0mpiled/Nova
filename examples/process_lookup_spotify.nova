@@ -1,0 +1,20 @@
+get Process
+
+# Find a process PID by executable name (case-insensitive, ".exe" optional).
+spotify_pid = Process.pid("Spotify.exe")
+
+if spotify_pid != none:
+    print("Spotify PID:", spotify_pid)
+
+    # Open the process by PID. The result also accepts a name directly.
+    spotify = Process.open(spotify_pid)
+
+    if spotify != none:
+        print("Name:", spotify.name)
+        print("PID:", spotify.id)
+        print("Memory:", spotify.memory_info())
+        spotify.close()
+else:
+    print("Spotify is not running")
+
+stop

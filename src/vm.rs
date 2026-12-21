@@ -952,13 +952,18 @@ impl Vm {
 
     fn call_function(&mut self, name: &str, argument_count: usize) -> Result<(), VmError> {
         let Some(function) = self.functions.get(name).cloned() else {
+            // Dotted calls carry the receiver as the first argument. Strip it
+            // when the receiver is a module (builtin module dictionary or a
+            // source module reference) so `Module.func(...)` keeps its existing
+            // argument list; otherwise keep it so `obj.method()` receives the
+            // object as its first argument.
+            let arguments = self.pop_many(argument_count, "function call")?;
+            let call_args = self.prepare_call_args(name, &arguments);
+
             if let Some((module_key, function_name)) = self.resolve_source_function(name) {
-                let arguments = self.pop_many(argument_count, "module function call")?;
-                return self.call_source_function(&module_key, &function_name, arguments);
+                return self.call_source_function(&module_key, &function_name, call_args);
             }
             if let Some(native) = self.resolve_native_function(name) {
-                let arguments = self.pop_many(argument_count, "native function call")?;
-
                 let value = if native.module == "UI" {
                     let arities: HashMap<_, _> = self
                         .functions
@@ -967,23 +972,23 @@ impl Vm {
                         .collect();
 
                     self.ui
-                        .call(&native, &arguments, |callback| {
+                        .call(&native, &call_args, |callback| {
                             arities.get(callback).copied()
                         })
                         .map_err(VmError::new)?
                 } else if native.module == "Draw" {
                     self.ui
-                        .draw_call(&native.name, &arguments)
+                        .draw_call(&native.name, &call_args)
                         .map_err(VmError::new)?
                 } else {
-                    crate::stdlib::call(&native, &arguments).map_err(VmError::new)?
+                    crate::stdlib::call(&native, &call_args).map_err(VmError::new)?
                 };
 
                 self.stack.push(value);
                 return Ok(());
             }
 
-            return self.call_builtin(name, argument_count);
+            return self.call_builtin(name, &call_args);
         };
 
         if function.parameters.len() != argument_count {
@@ -1019,18 +1024,19 @@ impl Vm {
             return Some(function.clone());
         }
 
-        let (module_name, item_name) = name.split_once('.')?;
-
-        let Value::Dictionary(exports) = self.lookup_variable(module_name)? else {
-            return None;
-        };
-
-        exports.iter().find_map(|(key, value)| match (key, value) {
-            (Value::String(key), Value::NativeFunction(function)) if key == item_name => {
-                Some(function.clone())
+        let (module_name, mut path) = name.split_once('.')?;
+        let mut current = self.lookup_variable(module_name)?;
+        loop {
+            let Value::Dictionary(exports) = current else {
+                return None;
+            };
+            if let Some(Value::NativeFunction(function)) = dictionary_get_string(exports, path) {
+                return Some(function.clone());
             }
-            _ => None,
-        })
+            let (segment, rest) = path.split_once('.')?;
+            current = dictionary_get_string(exports, segment)?;
+            path = rest;
+        }
     }
 
     fn resolve_source_function(&self, name: &str) -> Option<(String, String)> {
@@ -1053,19 +1059,20 @@ impl Vm {
         .then(|| (module_key.clone(), item_name.to_string()))
     }
 
-    fn call_builtin(&mut self, name: &str, argument_count: usize) -> Result<(), VmError> {
+    fn call_builtin(&mut self, name: &str, arguments: &[Value]) -> Result<(), VmError> {
         if !matches!(name, "int" | "float" | "str" | "bool" | "len") {
             return Err(VmError::new(format!("Undefined function '{}'.", name)));
         }
 
-        if argument_count != 1 {
+        if arguments.len() != 1 {
             return Err(VmError::new(format!(
                 "Function '{}' expects 1 argument but received {}.",
-                name, argument_count
+                name,
+                arguments.len()
             )));
         }
 
-        let value = self.pop("built-in function")?;
+        let value = &arguments[0];
 
         let converted = match name {
             "int" => Value::Int(value.to_int().map_err(VmError::new)?),
@@ -1094,6 +1101,129 @@ impl Vm {
 
         self.stack.push(converted);
         Ok(())
+    }
+
+    /// Dotted calls pass the receiver expression as the first argument. When the
+    /// receiver is a module (a builtin module dictionary or a source module
+    /// reference) the call is really `module.function(...)` and the receiver is
+    /// dropped; when it is a plain object the call is a bound method and the
+    /// receiver stays as the first argument the function receives.
+    fn prepare_call_args(&self, name: &str, arguments: &[Value]) -> Vec<Value> {
+        if !name.contains('.') {
+            return arguments.to_vec();
+        }
+        let receiver_path = name
+            .rsplit_once('.')
+            .map(|(receiver, _)| receiver)
+            .unwrap_or(name);
+        if crate::stdlib::is_builtin_module_path(receiver_path) {
+            // The parser did not prepend a receiver for builtin module calls;
+            // every argument is a real argument.
+            return arguments.to_vec();
+        }
+        // The parser prepended the receiver as the first argument. Drop it when
+        // it is a module alias/source reference; otherwise it is a real object
+        // and the call is a bound method that receives the object.
+        if let Some(receiver) = arguments.first()
+            && self.is_module_value(receiver)
+        {
+            return arguments[1..].to_vec();
+        }
+        arguments.to_vec()
+    }
+
+    fn is_module_value(&self, value: &Value) -> bool {
+        match value {
+            Value::ModuleReference(_) => true,
+            Value::Dictionary(_) => {
+                if Self::builtin_module_values()
+                    .iter()
+                    .any(|module| module == value)
+                {
+                    return true;
+                }
+                // Top-level registered module (e.g. a test/demo namespace).
+                if self.modules.values().any(|exports| {
+                    let dict: Value = Value::Dictionary(
+                        exports
+                            .iter()
+                            .map(|(key, item)| (Value::String(key.clone()), item.clone()))
+                            .collect(),
+                    );
+                    dict == *value
+                }) {
+                    return true;
+                }
+                // A function-only namespace dictionary (every entry is a
+                // callable or a nested module dictionary). Data-bearing
+                // objects such as a process handle dictionary are not shaped
+                // this way and remain bound-method receivers.
+                Self::is_module_shaped(value)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_module_shaped(value: &Value) -> bool {
+        let Value::Dictionary(entries) = value else {
+            return false;
+        };
+        entries.iter().all(|(_, item)| {
+            matches!(
+                item,
+                Value::NativeFunction(_) | Value::SourceFunction { .. } | Value::Dictionary(_)
+            )
+        })
+    }
+
+    fn builtin_module_values() -> &'static [Value] {
+        static MODULES: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+        MODULES.get_or_init(|| {
+            let mut values = Vec::new();
+            Self::collect_builtin_modules(&crate::stdlib::builtin_modules(), &mut values);
+            values
+        })
+    }
+
+    /// Collects every builtin module dictionary, including nested ones such as
+    /// `Windows.Process`, so dotted calls through a sub-module strip their
+    /// receiver just like top-level module calls do.
+    fn collect_builtin_modules(
+        modules: &std::collections::HashMap<String, std::collections::HashMap<String, Value>>,
+        out: &mut Vec<Value>,
+    ) {
+        for exports in modules.values() {
+            Self::collect_module_exports(exports, out);
+        }
+    }
+
+    fn collect_module_exports(
+        exports: &std::collections::HashMap<String, Value>,
+        out: &mut Vec<Value>,
+    ) {
+        let entries: Vec<(Value, Value)> = exports
+            .iter()
+            .map(|(key, value)| (Value::String(key.clone()), value.clone()))
+            .collect();
+        Self::collect_module_dictionary(&entries, out);
+    }
+
+    fn collect_module_dictionary(entries: &[(Value, Value)], out: &mut Vec<Value>) {
+        out.push(Value::Dictionary(entries.to_vec()));
+        for (_, value) in entries {
+            if let Value::Dictionary(nested) = value
+                && nested.iter().all(|(_, item)| {
+                    matches!(
+                        item,
+                        Value::NativeFunction(_)
+                            | Value::SourceFunction { .. }
+                            | Value::Dictionary(_)
+                    )
+                })
+            {
+                Self::collect_module_dictionary(nested, out);
+            }
+        }
     }
 
     fn return_from_function(&mut self, value_count: usize) -> Result<(), VmError> {
@@ -1228,6 +1358,16 @@ impl Vm {
             .last_mut()
             .ok_or_else(|| VmError::new("Loop instruction has no active loop."))
     }
+}
+
+fn dictionary_get_string<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
+    entries
+        .iter()
+        .rev()
+        .find_map(|(entry_key, value)| match entry_key {
+            Value::String(entry_key) if entry_key == key => Some(value),
+            _ => None,
+        })
 }
 
 fn format_print_value(value: &Value) -> String {

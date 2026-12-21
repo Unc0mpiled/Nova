@@ -4,7 +4,7 @@ use nova::bytecode::{Chunk, Instruction};
 use nova::compiler;
 use nova::lexer::Lexer;
 use nova::parser::Parser;
-use nova::value::Value;
+use nova::value::{NativeFunction, Value};
 use nova::vm::Vm;
 
 fn compile_source(source: &str) -> Result<nova::bytecode::Chunk, String> {
@@ -313,6 +313,33 @@ fn imports_use_registered_module_values() {
 
     assert_eq!(vm.globals().get("pi"), Some(&Value::Float(2.5)));
     assert_eq!(vm.output(), &["2.5 {pi: 2.5}".to_string()]);
+}
+
+#[test]
+fn nested_module_namespace_calls_resolve_through_dictionaries() {
+    let chunk = compile_source(
+        "get Outer\nfirst = Outer.Inner.upper(\"nova\")\ndirect = Outer.upper(\"deep\")\nprint(first, direct)\nstop",
+    )
+    .unwrap();
+    let mut vm = Vm::new(chunk);
+    let inner = Value::Dictionary(vec![(
+        Value::from("upper"),
+        Value::NativeFunction(NativeFunction::new("String", "upper")),
+    )]);
+    vm.register_module(
+        "Outer",
+        HashMap::from([
+            ("Inner".to_string(), inner),
+            (
+                "upper".to_string(),
+                Value::NativeFunction(NativeFunction::new("String", "upper")),
+            ),
+        ]),
+    );
+    vm.run().unwrap();
+    assert_eq!(vm.globals().get("first"), Some(&Value::from("NOVA")));
+    assert_eq!(vm.globals().get("direct"), Some(&Value::from("DEEP")));
+    assert_eq!(vm.output(), &["NOVA DEEP".to_string()]);
 }
 
 #[test]

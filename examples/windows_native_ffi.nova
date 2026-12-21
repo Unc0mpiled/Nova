@@ -1,0 +1,25 @@
+get Windows
+
+# Windows.Native.call and Windows.Library.call invoke arbitrary exports using
+# a typed signature: "return(arg1, arg2, ...)".
+kernel32 = Windows.Library.load("kernel32.dll")
+
+pid_address = Windows.Library.address(kernel32, "GetCurrentProcessId")
+pid = Windows.Native.call(pid_address, "uint()", [])
+current_pid = Windows.Process.current_id()
+print("Native.call GetCurrentProcessId:", pid == current_pid)
+
+wide_length = Windows.Library.call(kernel32, "lstrlenW", "int(wstr)", ["Nova"])
+print("lstrlenW('Nova'):", wide_length)
+
+rounded = Windows.Library.call(kernel32, "MulDiv", "int(int, int, int)", [7, 3, 2])
+print("MulDiv(7, 3, 2):", rounded)
+
+# Error codes can be set, read, and formatted with the OS message table.
+Windows.Native.set_last_error(2)
+error_code = Windows.Native.last_error()
+error_text = Windows.Native.error_text()
+print("Last error:", error_code, error_text)
+
+Windows.Library.unload(kernel32)
+stop

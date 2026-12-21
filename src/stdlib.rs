@@ -20,6 +20,60 @@ mod stdlib_extra;
 #[path = "stdlib_media.rs"]
 mod stdlib_media;
 
+/// Returns true if `path` names a builtin module, including nested ones such
+/// as `"Windows.Process"`. Used to decide whether a dotted call is a module
+/// call (receiver not passed to the function) or an object method call
+/// (receiver passed as the first argument).
+pub fn is_builtin_module_path(path: &str) -> bool {
+    static PATHS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    PATHS
+        .get_or_init(|| collect_module_paths(&builtin_modules()))
+        .contains(path)
+}
+
+fn collect_module_paths(
+    modules: &HashMap<String, HashMap<String, Value>>,
+) -> std::collections::HashSet<String> {
+    let mut paths = std::collections::HashSet::new();
+    for (name, exports) in modules {
+        paths.insert(name.clone());
+        collect_nested_module_paths(name, exports, &mut paths);
+    }
+    paths
+}
+
+fn collect_nested_module_paths(
+    prefix: &str,
+    exports: &HashMap<String, Value>,
+    paths: &mut std::collections::HashSet<String>,
+) {
+    for (key, value) in exports {
+        let Value::Dictionary(entries) = value else {
+            continue;
+        };
+        let is_module = entries.iter().all(|(_, item)| {
+            matches!(
+                item,
+                Value::NativeFunction(_) | Value::SourceFunction { .. } | Value::Dictionary(_)
+            )
+        });
+        if !is_module {
+            continue;
+        }
+        let path = format!("{prefix}.{key}");
+        paths.insert(path.clone());
+        let nested: HashMap<String, Value> = entries
+            .iter()
+            .filter_map(|(key, value)| match key {
+                Value::String(name) => Some((name.clone(), value.clone())),
+                _ => None,
+            })
+            .collect();
+        collect_nested_module_paths(&path, &nested, paths);
+    }
+}
+
 pub fn builtin_modules() -> HashMap<String, HashMap<String, Value>> {
     let mut modules = HashMap::new();
 
@@ -240,7 +294,23 @@ pub fn builtin_modules() -> HashMap<String, HashMap<String, Value>> {
         ("DateTime", &["now", "today", "parse", "format"][..]),
         (
             "Process",
-            &["list", "find", "info", "exists", "start", "is_running"][..],
+            &[
+                "list",
+                "find",
+                "info",
+                "exists",
+                "start",
+                "is_running",
+                "pid",
+                "pids",
+                "open",
+                "close",
+                "memory_info",
+                "inject_dll",
+                "kill",
+                "suspend",
+                "resume",
+            ][..],
         ),
         ("Program", &["list", "find", "info", "exists"][..]),
         ("HTTP", &["get", "post", "download"][..]),
@@ -305,6 +375,63 @@ pub fn builtin_modules() -> HashMap<String, HashMap<String, Value>> {
 }
 
 fn windows_module() -> HashMap<String, Value> {
+    let typed_reads = [
+        "read_int8",
+        "read_uint8",
+        "read_int16",
+        "read_uint16",
+        "read_int32",
+        "read_uint32",
+        "read_int64",
+        "read_uint64",
+        "read_float32",
+        "read_float64",
+        "read_u8",
+        "read_u32",
+        "read_u64",
+        "read_f32",
+        "read_f64",
+    ];
+    let typed_writes = [
+        "write_int8",
+        "write_uint8",
+        "write_int16",
+        "write_uint16",
+        "write_int32",
+        "write_uint32",
+        "write_int64",
+        "write_uint64",
+        "write_float32",
+        "write_float64",
+        "write_u8",
+        "write_u32",
+        "write_u64",
+        "write_f32",
+        "write_f64",
+    ];
+    let mut memory_functions = vec![
+        "allocate",
+        "alloc",
+        "free",
+        "info",
+        "protect",
+        "query",
+        "read",
+        "write",
+        "flush",
+        "read_string",
+        "write_string",
+        "read_cstring",
+        "write_cstring",
+        "read_ascii",
+        "write_ascii",
+        "regions",
+        "scan",
+        "scan_one",
+    ];
+    memory_functions.extend(typed_reads);
+    memory_functions.extend(typed_writes);
+
     let mut module = HashMap::new();
     for (namespace, functions) in [
         (
@@ -316,18 +443,146 @@ fn windows_module() -> HashMap<String, Value> {
                 "find",
                 "find_all",
                 "info",
+                "open",
+                "start",
+                "close",
+                "path",
+                "wait",
+                "exit_code",
+                "terminate",
+                "suspend",
+                "resume",
+                "modules",
+                "module_base",
+                "export",
+                "threads",
+                "inject_dll",
+                "inject_code",
+                "inject_shellcode",
             ][..],
         ),
-        ("Thread", &["current_id"][..]),
+        ("Inject", &["dll", "shellcode", "code"][..]),
+        (
+            "Thread",
+            &[
+                "current_id",
+                "open",
+                "close",
+                "suspend",
+                "resume",
+                "wait",
+                "exit_code",
+                "priority",
+                "set_priority",
+                "context",
+                "set_context",
+                "create",
+                "create_remote",
+            ][..],
+        ),
         (
             "System",
-            &["version", "architecture", "processor_count"][..],
+            &[
+                "version",
+                "version_info",
+                "architecture",
+                "processor_count",
+                "memory_status",
+                "computer_name",
+                "username",
+                "tick_count",
+                "environment",
+                "set_environment",
+                "is_debugger_present",
+                "beep",
+            ][..],
         ),
-        ("Memory", &["allocate", "free", "info"][..]),
+        (
+            "Token",
+            &[
+                "is_admin",
+                "is_elevated",
+                "enable_privilege",
+                "privileges",
+                "integrity_level",
+                "user",
+            ][..],
+        ),
+        ("Memory", memory_functions.as_slice()),
         (
             "Library",
-            &["load", "has_export", "export_info", "unload"][..],
+            &[
+                "load",
+                "load_ex",
+                "has_export",
+                "export_info",
+                "address",
+                "exports",
+                "call",
+                "unload",
+            ][..],
         ),
+        (
+            "Native",
+            &["call", "last_error", "set_last_error", "error_text"][..],
+        ),
+        (
+            "Registry",
+            &[
+                "read",
+                "read_all",
+                "write",
+                "create_key",
+                "delete_value",
+                "delete_key",
+                "delete_key_empty",
+                "exists",
+                "value_exists",
+                "list_keys",
+                "list_values",
+            ][..],
+        ),
+        (
+            "Window",
+            &[
+                "list",
+                "find",
+                "find_all",
+                "info",
+                "title",
+                "class_name",
+                "pid",
+                "thread_id",
+                "rect",
+                "client_rect",
+                "visible",
+                "enabled",
+                "minimized",
+                "maximized",
+                "valid",
+                "show",
+                "hide",
+                "minimize",
+                "maximize",
+                "restore",
+                "close",
+                "focus",
+                "activate",
+                "move",
+                "set_title",
+                "text",
+                "set_text",
+                "send",
+                "post",
+                "children",
+                "foreground",
+                "message_box",
+                "screen_size",
+                "cursor_position",
+                "set_cursor_position",
+            ][..],
+        ),
+        ("Clipboard", &["get_text", "set_text"][..]),
     ] {
         let exports = functions
             .iter()
@@ -365,8 +620,7 @@ pub fn call(function: &NativeFunction, arguments: &[Value]) -> Result<Value, Str
         "Memory" => stdlib_memory::call(&function.name, arguments),
         "Automation" => stdlib_automation::call(&function.name, arguments),
         "Draw" => stdlib_draw::call(&function.name, arguments),
-        "Windows.Process" | "Windows.Thread" | "Windows.System" | "Windows.Memory"
-        | "Windows.Library" => {
+        module if module.starts_with("Windows.") => {
             #[cfg(windows)]
             {
                 crate::stdlib_windows::call(&function.module, &function.name, arguments)
@@ -398,6 +652,30 @@ pub fn call(function: &NativeFunction, arguments: &[Value]) -> Result<Value, Str
 
 pub(crate) fn shape_markup(name: &str, args: &[Value]) -> Result<String, String> {
     stdlib_draw::shape_markup(name, args)
+}
+
+/// Returns the raw handle and metadata for an attached ProcessHandle. Used by
+/// the Windows API module so `Windows.*` and `Memory.*` share process handles.
+#[cfg(windows)]
+pub(crate) fn process_memory_raw_handle(
+    value: &Value,
+) -> Result<stdlib_process_memory::RawProcessHandle, String> {
+    stdlib_process_memory::raw_process(value)
+}
+
+/// Registers an opened Windows process handle in the shared process registry.
+#[cfg(windows)]
+pub(crate) fn register_windows_process(
+    pid: u32,
+    name: String,
+    handle: *mut std::ffi::c_void,
+) -> Result<Value, String> {
+    stdlib_process_memory::register_windows_process(pid, name, handle)
+}
+
+/// Detaches/closes a ProcessHandle owned by the shared process registry.
+pub(crate) fn close_process_handle(value: &Value) -> Result<Value, String> {
+    stdlib_process_memory::detach(value)
 }
 
 fn call_math(name: &str, arguments: &[Value]) -> Result<Value, String> {

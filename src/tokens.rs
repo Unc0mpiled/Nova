@@ -6,6 +6,7 @@ pub enum TokenKind {
     String,
     FString,
     Boolean,
+    None,
     Identifier,
 
     // Keywords

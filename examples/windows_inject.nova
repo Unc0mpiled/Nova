@@ -1,0 +1,27 @@
+get Windows
+
+# Remote-process calls also accept the current process, which is safe to try
+# without another application. Replace current_id() with a target PID to work
+# with another process that the current user is allowed to access.
+current_pid = Windows.Process.current_id()
+process = Windows.Process.open(current_pid)
+path = Windows.Process.path(process)
+print("Opened:", path)
+
+# Allocate, write, read, and release memory in the target process.
+scratch = Windows.Memory.alloc(process, 4096)
+Windows.Memory.write_u32(process, scratch, 287454020)
+value = Windows.Memory.read_u32(process, scratch)
+print("Remote scratch value:", value)
+Windows.Memory.free(process, scratch)
+
+# x64 shellcode: mov eax, 1337; ret
+shellcode = [184, 57, 5, 0, 0, 195]
+result = Windows.Inject.shellcode(process, shellcode, {"wait": true, "free": true, "timeout_ms": 5000})
+print("Shellcode thread exit code:", result["exit_code"], "freed:", result["freed"])
+
+# Windows.Inject.dll(process, "C:\\path\\to\\library.dll") starts LoadLibraryW
+# in the target and returns success, exit_code, thread_id, module_base, and timed_out.
+
+Windows.Process.close(process)
+stop

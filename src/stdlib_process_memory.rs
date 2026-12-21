@@ -260,6 +260,67 @@ fn open_backend(pid: u32) -> Result<ProcessBackend, String> {
     }
 }
 
+/// Information about an attached process whose OS handle is owned by the
+/// process registry. Used by the native Windows API module.
+#[cfg(windows)]
+pub(crate) struct RawProcessHandle {
+    pub handle: *mut std::ffi::c_void,
+    pub pid: u32,
+    pub name: String,
+}
+
+/// Registers an already-opened Windows process handle in the shared process
+/// registry so it can be used with both `Memory.*` and `Windows.*` functions.
+#[cfg(windows)]
+pub(crate) fn register_windows_process(
+    pid: u32,
+    name: String,
+    handle: *mut std::ffi::c_void,
+) -> Result<Value, String> {
+    let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    if id == 0 || id > i64::MAX as u64 {
+        // SAFETY: the caller transferred ownership of this OpenProcess/CreateProcess handle.
+        unsafe {
+            let _ = close_handle(handle);
+        }
+        return Err("Process handle ID space has been exhausted.".into());
+    }
+    registry()
+        .lock()
+        .map_err(|_| "Memory process registry is unavailable.")?
+        .insert(
+            id,
+            AttachedProcess {
+                pid,
+                name,
+                backend: ProcessBackend { handle },
+            },
+        );
+    Ok(Value::ProcessHandle(id))
+}
+
+/// Returns the raw Windows handle and metadata for an attached ProcessHandle.
+#[cfg(windows)]
+pub(crate) fn raw_process(value: &Value) -> Result<RawProcessHandle, String> {
+    let Value::ProcessHandle(id) = value else {
+        return Err(format!(
+            "Expected a ProcessHandle, received {}.",
+            value.type_name()
+        ));
+    };
+    let entries = registry()
+        .lock()
+        .map_err(|_| "Memory process registry is unavailable.")?;
+    let process = entries
+        .get(id)
+        .ok_or("ProcessHandle is detached or invalid.")?;
+    Ok(RawProcessHandle {
+        handle: process.backend.handle,
+        pid: process.pid,
+        name: process.name.clone(),
+    })
+}
+
 pub fn attach(target: &Value) -> Result<Value, String> {
     let (pid, name) = resolve_target(target)?;
     let backend = open_backend(pid)?;
@@ -819,7 +880,7 @@ pub fn get_regions(value: &Value, filter_value: Option<&Value>) -> Result<Value,
             }
             address = end;
         }
-        return Ok(Value::List(regions));
+        Ok(Value::List(regions))
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]

@@ -41,9 +41,10 @@ future design goals.
   circular-import handling, and import diagnostics.
 - More standard-library modules (including file, system, network, and process
   APIs) with explicit capability and error behavior.
-- Extend the initial `Windows` API namespace with process snapshots, safe
-  process/thread metadata, VM-aware thread scheduling, and typed DLL export
-  signatures before enabling native calls.
+- Mainstream C++-level Windows API support through the `Windows` namespaces
+  (process/thread control, remote memory, DLL loading/injection, typed native
+  calls, registry, windows, clipboard, tokens, and system information); see
+  [the standard library guide](standard_library.md).
 - Classes and object-oriented features, designed separately from the current
   function model.
 - A stable release process, end-user installers, `PATH` configuration,

@@ -92,7 +92,7 @@ pub(crate) fn shape_markup(name: &str, args: &[Value]) -> Result<String, String>
     } else {
         (true, 1.0, 1.0)
     };
-    let v = args[1..]
+    let v = args[1..count]
         .iter()
         .map(number)
         .collect::<Result<Vec<_>, _>>()?;

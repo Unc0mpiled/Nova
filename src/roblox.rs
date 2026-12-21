@@ -98,7 +98,7 @@ struct Generator {
 impl Generator {
     fn component(&mut self, method: &str, a: &[E], opts: Option<&E>) -> Result<String, String> {
         self.counter += 1;
-        let id = self.counter;
+        let _id = self.counter;
         let parent = a
             .first()
             .map(|x| self.expr(x))
@@ -283,6 +283,7 @@ impl Generator {
             E::Integer(n) => n.to_string(),
             E::Float(n) => n.to_string(),
             E::Boolean(b) => b.to_string(),
+            E::None => "nil".into(),
             E::String(s) => format!(
                 "\"{}\"",
                 s.replace('\\', "\\\\")
@@ -384,7 +385,7 @@ impl Generator {
                 .collect::<Result<Vec<_>, _>>()?;
             let value = match method {
                 "window" => {
-                    let title = args.get(0).cloned().unwrap_or_else(|| "NOVA".into());
+                    let title = args.first().cloned().unwrap_or_else(|| "NOVA".into());
                     let w = args.get(1).cloned().unwrap_or_else(|| "640".into());
                     let h = args.get(2).cloned().unwrap_or_else(|| "480".into());
                     format!(

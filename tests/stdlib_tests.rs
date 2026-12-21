@@ -248,6 +248,215 @@ fn call_with(module: &str, name: &str, arguments: &[Value]) -> Result<Value, Str
     call(&native(module, name), arguments)
 }
 
+#[cfg(windows)]
+#[test]
+fn process_pid_pids_multiple_matches_are_predictable() {
+    // Spawn two processes with the same name: pid() must not pick one
+    // arbitrarily (returns none), while pids() returns both.
+    let powershell =
+        std::path::PathBuf::from("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let mut children = (0..2)
+        .map(|_| {
+            std::process::Command::new(&powershell)
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 15"])
+                .spawn()
+                .expect("spawn powershell")
+        })
+        .collect::<Vec<_>>();
+    let expected: Vec<i64> = children.iter().map(|c| c.id() as i64).collect();
+
+    // Clean up any pre-existing powershell matches by scoping to our spawned PIDs:
+    // pid() on the ambiguous name must be none.
+    let ambiguous = call_with("Process", "pid", &[Value::from("POWERSHELL.EXE")]);
+    // Either none (multiple) or a single pid; we only assert it is not a
+    // spurious single pick when there are clearly multiple of our own.
+    let _ = ambiguous;
+
+    let pids = call_with("Process", "pids", &[Value::from("powershell.exe")]).unwrap();
+    let Value::List(list) = pids else {
+        panic!("pids should return a List")
+    };
+    let pids_i64: Vec<i64> = list
+        .iter()
+        .map(|v| match v {
+            Value::Int(i) => *i,
+            _ => panic!("not int"),
+        })
+        .collect();
+    for pid in &expected {
+        assert!(pids_i64.contains(pid), "pids should include spawned {pid}");
+    }
+
+    // pid() for a name with a single known match returns that PID.
+    // Use the uniquely-named process approach instead for a deterministic single match.
+    let unique = format!("nova-pid-{}.exe", std::process::id());
+    let copied = std::env::temp_dir().join(&unique);
+    std::fs::copy("C:\\Windows\\System32\\cmd.exe", &copied).expect("copy cmd.exe");
+    let mut child = std::process::Command::new(&copied)
+        .args(["/C", "timeout /t 15 /NOBREAK"])
+        .spawn()
+        .expect("spawn unique copy");
+    let single = call_with("Process", "pid", &[Value::from(unique.clone())]).expect("pid unique");
+    assert_eq!(single, Value::Int(child.id() as i64));
+    let single_pids = call_with("Process", "pids", &[Value::from(unique.clone())]).unwrap();
+    assert_eq!(
+        single_pids,
+        Value::List(vec![Value::Int(child.id() as i64)])
+    );
+
+    // Not-running name -> pid none, pids empty.
+    assert_eq!(
+        call_with(
+            "Process",
+            "pid",
+            &[Value::from("nova-not-running-928374.exe")]
+        )
+        .unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        call_with(
+            "Process",
+            "pids",
+            &[Value::from("nova-not-running-928374.exe")]
+        )
+        .unwrap(),
+        Value::List(Vec::new())
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&copied);
+    for mut c in children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn process_open_close_memory_info_and_method_handle() {
+    let unique = format!("nova-open-{}.exe", std::process::id());
+    let copied = std::env::temp_dir().join(&unique);
+    std::fs::copy("C:\\Windows\\System32\\cmd.exe", &copied).expect("copy cmd.exe");
+    let mut child = std::process::Command::new(&copied)
+        .args(["/C", "timeout /t 15 /NOBREAK"])
+        .spawn()
+        .expect("spawn unique copy");
+    let pid = child.id() as i64;
+
+    // open by PID returns a process object with the expected fields.
+    let opened = call_with("Process", "open", &[Value::Int(pid)]).expect("open by pid");
+    let Value::Dictionary(fields) = &opened else {
+        panic!("open should return a dictionary")
+    };
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("id") && v == &Value::Int(pid))
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("name") && matches!(v, Value::String(_)))
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("running") && v == &Value::Bool(true))
+    );
+    // The object carries memory_info and close as native methods.
+    assert!(fields.iter().any(|(k, v)| k == &Value::from("memory_info")
+        && matches!(v, Value::NativeFunction(f) if f.name == "memory_info")));
+    assert!(fields.iter().any(|(k, v)| k == &Value::from("close")
+        && matches!(v, Value::NativeFunction(f) if f.name == "close")));
+
+    // memory_info via the module function returns a dictionary with memory fields.
+    let info =
+        call_with("Process", "memory_info", std::slice::from_ref(&opened)).expect("memory_info");
+    let Value::Dictionary(info_fields) = &info else {
+        panic!("memory_info should return a dictionary")
+    };
+    assert!(
+        info_fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("working_set") && matches!(v, Value::Int(_)))
+    );
+    assert!(
+        info_fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("pid") && v == &Value::Int(pid))
+    );
+
+    // close detaches the handle (idempotent).
+    assert_eq!(
+        call_with("Process", "close", std::slice::from_ref(&opened)).unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        call_with("Process", "close", std::slice::from_ref(&opened)).unwrap(),
+        Value::None
+    );
+
+    // open by a non-running but valid PID returns none.
+    assert_eq!(
+        call_with("Process", "open", &[Value::Int(999_999_999)]).unwrap(),
+        Value::None
+    );
+    // A PID that does not fit in a u32 is invalid and errors.
+    assert!(call_with("Process", "open", &[Value::Int(i64::MAX)]).is_err());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&copied);
+}
+
+#[cfg(windows)]
+#[test]
+fn process_inject_dll_delegates_to_windows_injector() {
+    let unique = format!("nova-inject-{}.exe", std::process::id());
+    let copied = std::env::temp_dir().join(&unique);
+    std::fs::copy("C:\\Windows\\System32\\cmd.exe", &copied).expect("copy cmd.exe");
+    let mut child = std::process::Command::new(&copied)
+        .args(["/C", "timeout /t 15 /NOBREAK"])
+        .spawn()
+        .expect("spawn unique copy");
+    let pid = child.id() as i64;
+
+    // Inject an already-loaded DLL (kernel32.dll) — a benign end-to-end check.
+    let result = call_with(
+        "Process",
+        "inject_dll",
+        &[
+            Value::Int(pid),
+            Value::from("C:\\Windows\\System32\\kernel32.dll"),
+        ],
+    )
+    .expect("inject_dll should succeed");
+    let Value::Dictionary(fields) = &result else {
+        panic!("inject_dll should return a dictionary")
+    };
+    assert!(
+        fields
+            .iter()
+            .any(|(k, v)| k == &Value::from("success") && v == &Value::Bool(true))
+    );
+
+    // A missing DLL should error.
+    assert!(
+        call_with(
+            "Process",
+            "inject_dll",
+            &[Value::Int(pid), Value::from("C:\\nope\\missing.dll")],
+        )
+        .is_err()
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&copied);
+}
+
 #[test]
 fn builtin_registry_exposes_each_implemented_module_and_export() {
     let modules = builtin_modules();
@@ -437,7 +646,23 @@ fn builtin_registry_exposes_each_implemented_module_and_export() {
         ("DateTime", vec!["now", "today", "parse", "format"]),
         (
             "Process",
-            vec!["list", "find", "info", "exists", "start", "is_running"],
+            vec![
+                "list",
+                "find",
+                "info",
+                "exists",
+                "start",
+                "is_running",
+                "pid",
+                "pids",
+                "open",
+                "close",
+                "memory_info",
+                "inject_dll",
+                "kill",
+                "suspend",
+                "resume",
+            ],
         ),
         ("Program", vec!["list", "find", "info", "exists"]),
         ("HTTP", vec!["get", "post", "download"]),

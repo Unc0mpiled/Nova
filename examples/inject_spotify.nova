@@ -1,0 +1,52 @@
+get Process
+get Files
+
+# Inject a DLL into a live, running Spotify process.
+#
+# 1. Set dll_path to your compiled (x64) DLL and target_name to the Spotify
+#    executable you want to inject into.
+# 2. Run this file:  nova examples\inject_spotify.nova
+#
+# A normal C/C++ DLL's DllMain runs inside the target process when it is
+# loaded, so anything your DLL does there (hook, patch, start a thread, ...) runs
+# in the context of Spotify.
+
+dll_path = "C:\\path\\to\\your_library.dll"   # must be x64 to match Spotify.exe
+target_name = "Spotify.exe"
+
+ok = true
+
+if not Files.exists(dll_path):
+    print("DLL not found:", dll_path)
+    print("Build your DLL as x64 and set dll_path above, then run again.")
+    ok = false
+
+pids = Process.pids(target_name)
+
+if len(pids) == 0:
+    print(target_name, "is not running. Start Spotify and try again.")
+    ok = false
+
+if ok:
+    target_pid = pids[0]
+    proc = Process.open(target_pid)
+    if proc == none:
+        print("Could not open PID", target_pid, "- run Nova as the same user (or elevated) as Spotify.")
+        ok = false
+    else:
+        print("Found", len(pids), "matching", target_name, "process(es):", pids)
+        print("Injecting", dll_path, "into PID", target_pid, "(", proc.name, ") ...")
+        result = Process.inject_dll(target_pid, dll_path, {"timeout_ms": 5000})
+        if result["success"]:
+            print("Injection succeeded. DLL loaded at", result["module_base"], "in the target (thread", result["thread_id"], ").")
+        else:
+            if result["timed_out"]:
+                print("Injection timed out; the DLL may still be loading. Try a larger timeout_ms.")
+            else:
+                print("Injection failed (exit code:", result["exit_code"], ").")
+                print("  Common causes: architecture mismatch (build x64 for Spotify.exe),")
+                print("  access denied (run Nova at the same integrity level as Spotify),")
+                print("  or antivirus/AMSI blocking the injected DLL.")
+        Process.close(proc)
+
+stop

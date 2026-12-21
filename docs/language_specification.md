@@ -60,7 +60,18 @@ Nova currently supports six source-level data types:
 | `Dictionary` | Key/value collection | `{"active": true}` |
 
 The VM also uses an internal `None` result for operations that do not return a
-value. `None` is not currently a source literal.
+value. The `none` source literal denotes that same value and can be compared
+with `==`/!=, e.g. `if Process.pid("notepad.exe") != none:`.
+
+### Bound method calls
+
+A dotted call whose receiver is not a module — for example `obj.method()` —
+passes the receiver object as the first argument to the method, so dictionaries
+can carry behavior: a function stored in a dictionary is invoked with the
+dictionary as its first argument. Calls whose receiver is a module
+(`Math.sqrt`, `Process.pid`, `Windows.Process.list`, or a nested module such as
+`Windows.Process.list`) keep their existing argument list and do not receive a
+receiver.
 
 ## 2.3 Variable Reassignment
 

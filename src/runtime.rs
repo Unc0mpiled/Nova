@@ -212,6 +212,7 @@ impl Runtime {
             Expression::Float(_) => Err(RuntimeError::new("Float literal must be finite.")),
             Expression::String(value) => Ok(Value::String(value.clone())),
             Expression::Boolean(value) => Ok(Value::Bool(*value)),
+            Expression::None => Ok(Value::None),
             Expression::Identifier(name) => {
                 let value = self.get(name)?.clone();
                 value.validate_finite().map_err(RuntimeError::new)?;

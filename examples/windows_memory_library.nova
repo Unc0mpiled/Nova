@@ -3,13 +3,25 @@ get Windows
 # Windows.Memory allocations belong to this Nova process and are opaque handles.
 allocation = Windows.Memory.allocate(4096)
 print("Allocated bytes:", allocation["size"])
+address = allocation["address"]
+Windows.Memory.write_u32(address, 123456)
+value = Windows.Memory.read_u32(address)
+region = Windows.Memory.query(address)
+print("Read back:", value)
+print("Region kind:", region["kind"])
 Windows.Memory.free(allocation)
 
-# DLL handles stay in this process. Export inspection is supported; calling
-# exports is intentionally unavailable until Nova has typed FFI signatures.
+# DLL handles stay in this process. Exports can be inspected and called through
+# typed FFI signatures.
 library = Windows.Library.load("kernel32.dll")
 print("GetCurrentProcessId exists:", Windows.Library.has_export(library, "GetCurrentProcessId"))
-print("GetCurrentProcessId export:", Windows.Library.export_info(library, "GetCurrentProcessId"))
+info = Windows.Library.export_info(library, "GetCurrentProcessId")
+print("GetCurrentProcessId export:", info["name"], info["address"])
+pid = Windows.Library.call(library, "GetCurrentProcessId", "uint()", [])
+current_pid = Windows.Process.current_id()
+print("GetCurrentProcessId returned current PID:", pid == current_pid)
+uptime = Windows.Library.call(library, "GetTickCount64", "uint64()", [])
+print("System uptime (ms):", uptime)
 Windows.Library.unload(library)
 
 stop

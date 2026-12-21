@@ -114,6 +114,7 @@ fn strip_expression(expression: Expression) -> Expression {
         Expression::Float(value) => Expression::Float(value),
         Expression::String(value) => Expression::String(value),
         Expression::Boolean(value) => Expression::Boolean(value),
+        Expression::None => Expression::None,
         Expression::Identifier(name) => Expression::Identifier(name),
         Expression::List(values) => {
             Expression::List(values.into_iter().map(strip_expression).collect())

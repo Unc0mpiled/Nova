@@ -116,6 +116,9 @@ pub enum Expression {
 
     Boolean(bool),
 
+    /// The `none` literal, representing the absence of a value.
+    None,
+
     Identifier(String),
 
     List(Vec<Expression>),

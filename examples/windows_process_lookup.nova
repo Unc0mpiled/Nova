@@ -1,0 +1,59 @@
+get Process
+get Files
+get System
+get Random
+get Time
+
+# Happy-path demo with a uniquely-named process so name lookups are
+# unambiguous. Spawns a copy of powershell.exe under a fresh name, then shows
+# the full simple API: pid(), exists(), pids(), open() by PID and by name,
+# memory_info() (method + module form), inject_dll, and close().
+
+# Seed the RNG with the current time so the temp name is unique per run.
+Random.seed(int(Time.now() * 1000000))
+suffix = Random.integer(100000, 999999)
+temp = System.temporary_directory()
+name = "nova-demo-" + str(suffix) + ".exe"
+source = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+destination = temp + "\\" + name
+Files.copy(source, destination)
+
+child = Process.start(destination, ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+print("Spawned:", name, "PID:", child)
+
+# 1. Find the PID by executable name (unique match -> returns a PID).
+found = Process.pid(name)
+print("Process.pid(name):", found)
+print("PID matches child:", found == child)
+
+# 2. Existence and all matching PIDs.
+print("Process.exists(name):", Process.exists(name))
+print("Process.pids(name):", Process.pids(name))
+
+# 3. Open by PID and read information with the method syntax.
+proc = Process.open(child)
+if proc != none:
+    print("Name:", proc.name)
+    print("ID:", proc.id)
+    print("Running:", proc.running)
+    print("Memory (method):", proc.memory_info())
+    print("Memory (module):", Process.memory_info(proc))
+
+    # 4. Open directly by name (unambiguous here).
+    by_name = Process.open(name)
+    if by_name != none:
+        print("Opened by name:", by_name.name, by_name.id)
+        Process.close(by_name)
+
+    # 5. Inject a DLL into the target process (kernel32.dll is already loaded,
+    #    a benign end-to-end check of the injection path).
+    result = Process.inject_dll(proc.id, "C:\\Windows\\System32\\kernel32.dll")
+    print("inject_dll success:", result["success"])
+
+    # 6. Close (method syntax) and confirm it is no longer tracked as open.
+    proc.close()
+    print("Closed via method.")
+else:
+    print("Failed to open the child process.")
+
+stop

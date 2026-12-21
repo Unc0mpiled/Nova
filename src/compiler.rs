@@ -455,6 +455,8 @@ impl Compiler {
 
             Expression::Boolean(value) => self.emit_constant(Value::Bool(*value)),
 
+            Expression::None => self.emit_constant(Value::None),
+
             Expression::Identifier(name) => {
                 self.chunk.write(Instruction::LoadVariable(name.clone()));
             }

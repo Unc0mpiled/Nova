@@ -562,6 +562,7 @@ impl Parser {
                 // `get` is a Nova keyword for imports, but it is also a valid
                 // member name after a dot (for example, Collections.get(...)).
                 let name = self.consume_member_name("Expected a member name after '.'.")?;
+                let receiver = expression.clone();
 
                 expression = Expression::Member {
                     object: Box::new(expression),
@@ -572,8 +573,18 @@ impl Parser {
                     let call_name = qualified_name(&expression).ok_or_else(|| {
                         "Only named functions can be called through a module.".to_string()
                     })?;
-
-                    expression = self.finish_call(call_name)?;
+                    let receiver_path = qualified_name(&receiver).ok_or_else(|| {
+                        "Only named functions can be called through a module.".to_string()
+                    })?;
+                    if crate::stdlib::is_builtin_module_path(&receiver_path) {
+                        // Builtin module call: no receiver argument.
+                        expression = self.finish_call(call_name)?;
+                    } else {
+                        // Object method call: pass the receiver as the first
+                        // argument. The VM strips it only when it turns out to be
+                        // a module alias/reference, and keeps it for real objects.
+                        expression = self.finish_call_with_receiver(receiver, call_name)?;
+                    }
                 }
             } else {
                 break;
@@ -649,6 +660,8 @@ impl Parser {
             TokenKind::FString => self.parse_f_string(&token.lexeme, token.line, token.column),
 
             TokenKind::Boolean => Ok(Expression::Boolean(token.lexeme == "true")),
+
+            TokenKind::None => Ok(Expression::None),
 
             TokenKind::Identifier => {
                 let name = token.lexeme;
@@ -869,7 +882,25 @@ impl Parser {
     // ---------------------------------------------------------
 
     fn finish_call(&mut self, name: String) -> Result<Expression, String> {
-        let mut arguments = Vec::new();
+        self.finish_call_with_arguments(name, Vec::new())
+    }
+
+    /// Builds a call whose first argument is `receiver`, used for dotted method
+    /// calls (`receiver.method(...)`). The VM decides whether that leading
+    /// receiver is a module (and strips it) or an object (and keeps it).
+    fn finish_call_with_receiver(
+        &mut self,
+        receiver: Expression,
+        name: String,
+    ) -> Result<Expression, String> {
+        self.finish_call_with_arguments(name, vec![receiver])
+    }
+
+    fn finish_call_with_arguments(
+        &mut self,
+        name: String,
+        mut arguments: Vec<Expression>,
+    ) -> Result<Expression, String> {
         let mut named_arguments = Vec::new();
         let mut saw_named_argument = false;
 

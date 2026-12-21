@@ -145,5 +145,7 @@ windows on Windows; see [the UI guide](ui.md) for its event loop and WebView2
 requirement.
 
 On Windows, `get Windows` imports nested native namespaces such as
-`Windows.Process` and `Windows.System`; see [the standard library guide](standard_library.md)
-for supported calls and platform limitations.
+`Windows.Process`, `Windows.Memory`, `Windows.Library`, `Windows.Native`,
+`Windows.Registry`, `Windows.Window`, and `Windows.System`; see
+[the standard library guide](standard_library.md) for supported calls and
+platform limitations.

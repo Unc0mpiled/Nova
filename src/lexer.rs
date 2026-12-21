@@ -574,6 +574,8 @@ impl Lexer {
         let kind = match text.as_str() {
             "true" | "false" => TokenKind::Boolean,
 
+            "none" => TokenKind::None,
+
             "if" => TokenKind::If,
             "elif" => TokenKind::Elif,
             "else" => TokenKind::Else,
@@ -633,10 +635,10 @@ impl Lexer {
             TokenKind::LeftBracket => self.delimiters.push(TokenKind::RightBracket),
             TokenKind::LeftBrace => self.delimiters.push(TokenKind::RightBrace),
 
-            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
-                if self.delimiters.last() == Some(&kind) {
-                    self.delimiters.pop();
-                }
+            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace
+                if self.delimiters.last() == Some(&kind) =>
+            {
+                self.delimiters.pop();
             }
 
             _ => {}

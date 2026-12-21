@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::value::Value;
+use crate::value::{NativeFunction, Value};
 
 static RNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
 
@@ -653,6 +653,212 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process.open / close / memory_info / inject_dll (Windows).
+//
+// `Process.open` returns a dictionary describing a process and keeping the
+// underlying handle registered so `Process.close` and `Process.memory_info`
+// can act on the same process. Handles opened here are tracked by PID so the
+// object can be used with the simple `spotify.memory_info()` / `spotify.close()`
+// method syntax as well as the `Process.memory_info(spotify)` / `Process.close(spotify)`
+// module form.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(
+        desired_access: u32,
+        inherit_handle: i32,
+        process_id: u32,
+    ) -> *mut std::ffi::c_void;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[cfg(windows)]
+#[link(name = "psapi")]
+unsafe extern "system" {
+    fn GetProcessMemoryInfo(
+        process: *mut std::ffi::c_void,
+        counters: *mut ProcessMemoryCounters,
+        size: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+#[cfg(windows)]
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+#[cfg(windows)]
+const PROCESS_VM_READ: u32 = 0x0010;
+#[cfg(windows)]
+const PROCESS_VM_OPERATION: u32 = 0x0008;
+#[cfg(windows)]
+const PROCESS_VM_WRITE: u32 = 0x0020;
+#[cfg(windows)]
+const PROCESS_CREATE_THREAD: u32 = 0x0002;
+
+/// Tracks handles opened by `Process.open` keyed by PID. The value is the
+/// ProcessHandle id stored in the shared registry so `close`/`memory_info` can
+/// reuse it without reopening.
+#[cfg(windows)]
+static OPENED_PROCESSES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, u64>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn opened_track() -> &'static std::sync::Mutex<std::collections::HashMap<u32, u64>> {
+    OPENED_PROCESSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Extracts a PID from a process target: an Int PID, a process dictionary
+/// returned by `Process.open` (via its `id`/`pid` field), or a String name
+/// resolved to a single running process.
+#[cfg(windows)]
+fn resolve_target_pid(label: &str, target: &Value) -> Result<Option<u32>, String> {
+    match target {
+        Value::Int(pid) => Ok(u32::try_from(*pid).ok()),
+        Value::Dictionary(entries) => {
+            let key = entries
+                .iter()
+                .find(|(key, _)| key == &Value::from("id") || key == &Value::from("pid"))
+                .map(|(_, value)| value);
+            match key {
+                Some(Value::Int(pid)) => Ok(u32::try_from(*pid).ok()),
+                _ => Err(format!(
+                    "{label} expects a process PID, a process name, or a process opened by Process.open."
+                )),
+            }
+        }
+        Value::String(name) => {
+            let matches = list_processes()?
+                .into_iter()
+                .filter(|p| process_names_match(&p.name, name))
+                .collect::<Vec<_>>();
+            match matches.len() {
+                0 => Ok(None),
+                1 => Ok(matches[0].pid.try_into().ok()),
+                _ => Err(format!(
+                    "{label} matched multiple processes named '{}'; use Process.pids to pick a PID.",
+                    name
+                )),
+            }
+        }
+        other => Err(format!(
+            "{label} expects a PID, process name, or Process.open result, received {}.",
+            other.type_name()
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn open_process_handle(
+    pid: u32,
+    access: u32,
+    label: &str,
+) -> Result<*mut std::ffi::c_void, String> {
+    // SAFETY: OpenProcess takes scalar arguments and a PID; the returned handle
+    // is owned by the caller and closed with CloseHandle.
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "{label} could not open process {pid} (Windows error {code})."
+        ));
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn close_raw_handle(handle: *mut std::ffi::c_void) {
+    // SAFETY: handle was obtained from OpenProcess and is not null.
+    unsafe {
+        CloseHandle(handle);
+    }
+}
+
+#[cfg(windows)]
+fn memory_info_for_handle(handle: *mut std::ffi::c_void, pid: u32) -> Result<Value, String> {
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: handle is a valid process handle with query access and counters
+    // is a properly sized writable buffer.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            handle,
+            &mut counters,
+            std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "Could not read memory info for process {pid} (Windows error {}).",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok(Value::Dictionary(vec![
+        (
+            Value::from("working_set"),
+            Value::Int(counters.working_set_size as i64),
+        ),
+        (
+            Value::from("peak_working_set"),
+            Value::Int(counters.peak_working_set_size as i64),
+        ),
+        (
+            Value::from("pagefile_usage"),
+            Value::Int(counters.pagefile_usage as i64),
+        ),
+        (
+            Value::from("peak_pagefile_usage"),
+            Value::Int(counters.peak_pagefile_usage as i64),
+        ),
+        (
+            Value::from("page_faults"),
+            Value::Int(counters.page_fault_count as i64),
+        ),
+        (Value::from("pid"), Value::Int(pid as i64)),
+    ]))
+}
+
+/// Returns the open handle for a PID, preferring a handle registered by
+/// `Process.open` and otherwise opening a temporary query/read handle.
+#[cfg(windows)]
+fn acquire_handle(pid: u32, label: &str) -> Result<(*mut std::ffi::c_void, bool), String> {
+    if let Some(id) = opened_track()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pid).copied())
+    {
+        let value = Value::ProcessHandle(id);
+        if let Ok(raw) = crate::stdlib::process_memory_raw_handle(&value) {
+            return Ok((raw.handle, false));
+        }
+    }
+    let access = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
+    let handle = open_process_handle(pid, access, label)?;
+    Ok((handle, true))
+}
+
 fn process_api(module: &str, name: &str, a: &[Value]) -> Result<Value, String> {
     let label = format!("{}.{}", module, name);
     match name {
@@ -732,6 +938,238 @@ fn process_api(module: &str, name: &str, a: &[Value]) -> Result<Value, String> {
                 .spawn()
                 .map_err(|e| format!("Cannot start process '{}': {}", program, e))?;
             Ok(Value::Int(child.id() as i64))
+        }
+        "kill" | "suspend" | "resume" => {
+            #[cfg(windows)]
+            {
+                let function = match name {
+                    "kill" => "terminate",
+                    "suspend" => "suspend",
+                    _ => "resume",
+                };
+                crate::stdlib_windows::call("Windows.Process", function, a)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = a;
+                Err(format!("{label} is available only on Windows."))
+            }
+        }
+        "inject_dll" => {
+            #[cfg(windows)]
+            {
+                // Delegate to the full Windows injector so architecture checks,
+                // options, and error reporting match Windows.Inject.dll exactly.
+                crate::stdlib_windows::call("Windows.Process", "inject_dll", a)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = a;
+                Err("Process.inject_dll is available only on Windows.".into())
+            }
+        }
+        "pid" => {
+            arity(&label, a, 1)?;
+            match &a[0] {
+                Value::Int(pid) => {
+                    let pid = *pid;
+                    let running = list_processes()?.iter().any(|p| p.pid == pid);
+                    Ok(if running {
+                        Value::Int(pid)
+                    } else {
+                        Value::None
+                    })
+                }
+                Value::String(name) => {
+                    let matches = list_processes()?
+                        .into_iter()
+                        .filter(|p| process_names_match(&p.name, name))
+                        .collect::<Vec<_>>();
+                    // Predictable: a PID only when exactly one process matches,
+                    // otherwise none. Use pids() to inspect multiple matches.
+                    Ok(match matches.len() {
+                        1 => Value::Int(matches[0].pid),
+                        _ => Value::None,
+                    })
+                }
+                other => Err(format!(
+                    "{label} expects a process name (String) or PID (Int), received {}.",
+                    other.type_name()
+                )),
+            }
+        }
+        "pids" => {
+            arity(&label, a, 1)?;
+            match &a[0] {
+                Value::Int(pid) => {
+                    let pid = *pid;
+                    let running = list_processes()?.iter().any(|p| p.pid == pid);
+                    Ok(Value::List(if running {
+                        vec![Value::Int(pid)]
+                    } else {
+                        Vec::new()
+                    }))
+                }
+                Value::String(name) => {
+                    let pids = list_processes()?
+                        .into_iter()
+                        .filter(|p| process_names_match(&p.name, name))
+                        .map(|p| Value::Int(p.pid))
+                        .collect();
+                    Ok(Value::List(pids))
+                }
+                other => Err(format!(
+                    "{label} expects a process name (String) or PID (Int), received {}.",
+                    other.type_name()
+                )),
+            }
+        }
+        "open" | "close" | "memory_info" => {
+            #[cfg(windows)]
+            {
+                match name {
+                    "open" => {
+                        if a.len() != 1 {
+                            return Err(format!(
+                                "{label} expects 1 argument (a PID, process name, or Process.open result), received {}.",
+                                a.len()
+                            ));
+                        }
+                        // Resolve the target to a single PID. A name must match
+                        // exactly one process; otherwise we return none rather
+                        // than picking one arbitrarily (use pids() to choose).
+                        let pid: u32 = match &a[0] {
+                            Value::Int(pid) => u32::try_from(*pid)
+                                .map_err(|_| format!("{label} PID is out of range."))?,
+                            Value::String(name) => {
+                                let matches = list_processes()?
+                                    .into_iter()
+                                    .filter(|p| process_names_match(&p.name, name))
+                                    .collect::<Vec<_>>();
+                                if matches.len() != 1 {
+                                    return Ok(Value::None);
+                                }
+                                matches[0]
+                                    .pid
+                                    .try_into()
+                                    .map_err(|_| format!("{label} PID is out of range."))?
+                            }
+                            Value::Dictionary(entries) => {
+                                let pid_value = entries
+                                    .iter()
+                                    .find(|(key, _)| {
+                                        key == &Value::from("id") || key == &Value::from("pid")
+                                    })
+                                    .map(|(_, value)| value);
+                                match pid_value {
+                                    Some(Value::Int(pid)) => u32::try_from(*pid)
+                                        .map_err(|_| format!("{label} PID is out of range."))?,
+                                    _ => {
+                                        return Err(format!(
+                                            "{label} expects a PID, process name, or a process from Process.open."
+                                        ));
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "{label} expects a PID, process name, or a process from Process.open, received {}.",
+                                    other.type_name()
+                                ));
+                            }
+                        };
+                        let access = PROCESS_CREATE_THREAD
+                            | PROCESS_VM_OPERATION
+                            | PROCESS_VM_WRITE
+                            | PROCESS_VM_READ
+                            | PROCESS_QUERY_INFORMATION
+                            | PROCESS_QUERY_LIMITED_INFORMATION;
+                        let handle = match open_process_handle(pid, access, &label) {
+                            Ok(handle) => handle,
+                            Err(_) => return Ok(Value::None),
+                        };
+                        let name_text = list_processes()?
+                            .into_iter()
+                            .find(|p| p.pid == pid as i64)
+                            .map(|p| p.name)
+                            .unwrap_or_default();
+                        let registered = crate::stdlib::register_windows_process(
+                            pid,
+                            name_text.clone(),
+                            handle,
+                        )?;
+                        let handle_id = match registered {
+                            Value::ProcessHandle(id) => id,
+                            _ => unreachable!(),
+                        };
+                        opened_track()
+                            .lock()
+                            .map_err(|_| "Process handle tracker unavailable.")?
+                            .insert(pid, handle_id);
+                        Ok(Value::Dictionary(vec![
+                            (Value::from("name"), Value::String(name_text)),
+                            (Value::from("id"), Value::Int(pid as i64)),
+                            (Value::from("pid"), Value::Int(pid as i64)),
+                            (Value::from("running"), Value::Bool(true)),
+                            (
+                                Value::from("memory_info"),
+                                Value::NativeFunction(NativeFunction::new(
+                                    "Process",
+                                    "memory_info",
+                                )),
+                            ),
+                            (
+                                Value::from("close"),
+                                Value::NativeFunction(NativeFunction::new("Process", "close")),
+                            ),
+                        ]))
+                    }
+                    "close" => {
+                        if a.len() != 1 {
+                            return Err(format!(
+                                "{label} expects 1 argument (a process from Process.open or a PID), received {}.",
+                                a.len()
+                            ));
+                        }
+                        if let Some(pid) = resolve_target_pid(&label, &a[0])? {
+                            if let Some(id) = opened_track()
+                                .lock()
+                                .map_err(|_| "Process handle tracker unavailable.")?
+                                .remove(&pid)
+                            {
+                                let _ =
+                                    crate::stdlib::close_process_handle(&Value::ProcessHandle(id));
+                            }
+                        }
+                        Ok(Value::None)
+                    }
+                    "memory_info" => {
+                        if a.len() != 1 {
+                            return Err(format!(
+                                "{label} expects 1 argument (a process from Process.open or a PID), received {}.",
+                                a.len()
+                            ));
+                        }
+                        let Some(pid) = resolve_target_pid(&label, &a[0])? else {
+                            return Ok(Value::None);
+                        };
+                        let (handle, temporary) = acquire_handle(pid, &label)?;
+                        let result = memory_info_for_handle(handle, pid);
+                        if temporary {
+                            close_raw_handle(handle);
+                        }
+                        result
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = a;
+                Err(format!(
+                    "{label} is available only on Windows (process handles and memory info)."
+                ))
+            }
         }
         _ => Err(format!("{} has no function '{}'.", module, name)),
     }

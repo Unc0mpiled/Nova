@@ -141,11 +141,197 @@ The `Process` library remains separate from Nova-owned memory.
 
 ## Windows API
 
-`get Windows` provides a Windows-only native namespace. `Windows.Process.current_id()` and `current_name()` use the current process APIs; `list()` returns process dictionaries with `pid`, executable `name`, and `architecture`; `info(pid)` returns one such dictionary or `None` if the process has exited; `find(name)` performs a case-insensitive exact executable-name match and returns the lowest-PID match or `None`; `find_all(name)` returns every exact match. Architecture uses `IsWow64Process2` when Windows provides it and falls back to `IsWow64Process`. Windows can deny query access or a process can exit during enumeration; in those records `architecture` is `None` and `architecture_error` describes the failure. `Windows.Thread.current_id()` returns the calling thread ID. `Windows.System.version()`, `architecture()`, and `processor_count()` expose OS version data, native processor architecture, and active processor count. `Windows.Memory.info()` reports page size and allocation granularity. On non-Windows hosts these calls return a platform error.
+`get Windows` exposes a Windows-only native API family under nested namespaces:
+`Windows.Process`, `Windows.Inject`, `Windows.Thread`, `Windows.System`,
+`Windows.Token`, `Windows.Memory`, `Windows.Library`, `Windows.Native`,
+`Windows.Registry`, `Windows.Window`, and `Windows.Clipboard`. Import the root
+with `get Windows` and call `Windows.<Namespace>.<function>(...)`. Calls use
+the Win32 API directly and report failures as errors containing the Windows
+error code and system message. These APIs do not elevate privileges or bypass
+access controls: protected processes, services, and secured registry keys still
+require the appropriate rights, elevation, or privileges such as
+`SeDebugPrivilege`. On non-Windows hosts every function returns a platform
+error stating that the API is available only on Windows.
 
-`Windows.Memory.allocate(size)` reserves and commits up to 256 MiB in the Nova process and returns a dictionary containing an opaque `handle` and `size`; `Windows.Memory.free(allocation)` releases it. The allocation is intentionally not readable/writable from Nova yet. `Windows.Library.load(path)` loads a DLL into Nova's process and returns an opaque integer handle; it does not load the DLL into another process. `has_export(handle, name)` checks for an export; `export_info(handle, name)` returns `None` if absent or a dictionary with the export's name and local address; `unload(handle)` releases the loader reference. Export addresses are informational and cannot be called from Nova. Nova cannot invoke DLL exports because it has no typed FFI signatures or argument/result marshalling. Do not use these APIs for remote-process DLL injection; that operation is not provided. Explicitly unload libraries when finished.
+Example programs: `examples/windows_system.nova`,
+`examples/windows_memory_library.nova`, `examples/windows_native_ffi.nova`,
+`examples/windows_inject.nova`, and `examples/windows_registry_window.nova`.
+See `examples/windows_inject.nova` for remote-memory and shellcode usage.
 
-Thread creation/joins remain unsupported: Nova functions execute in the VM and cannot safely be invoked from a separate native thread. These APIs do not elevate privileges or bypass process access controls. Windows system and loader calls return errors with `GetLastError` when available.
+### Processes, threads, and injection
+
+Process functions accept a process reference: a PID `Int`, an executable name
+`String` (which must match exactly one running process), a process dictionary
+with a `pid` field, or a `ProcessHandle` from `Windows.Process.open`,
+`Windows.Process.start`, or the legacy `Memory.attach` / `Process` APIs.
+Handles opened with `Windows.Process.open` should be released with
+`Windows.Process.close`. Operations that need specific rights open a
+short-lived handle with those rights and close it when finished.
+
+- `Windows.Process.current_id()`, `current_name()`, `path([target])`,
+  `list()`, `find(name)`, `find_all(name)`, `info(target)`.
+- `Windows.Process.open(target[, {"access": name_or_int}])` returns a
+  `ProcessHandle`; `close(process)` releases it.
+- `Windows.Process.start(program[, arguments[, options]])` launches a process
+  without a shell and returns a `ProcessHandle`. Options: `directory`/`cwd`,
+  `suspended`, `hidden`, `new_console`, `detached`, `no_window`,
+  `inherit_handles`, `show_window`, and `wait`.
+- `Windows.Process.wait(target[, timeout_ms])` returns `Bool` (`-1` or omitted
+  waits indefinitely); `exit_code(target)` returns the exit code;
+  `terminate(target[, code])`; `suspend(target)` and `resume(target)`.
+- `Windows.Process.modules(target)` returns `{name, path, base, size, entry}`
+  records; `module_base(target, module)` returns a base address;
+  `export(target, module, name_or_ordinal)` returns the export address in the
+  target process or `None`; `threads(target)` returns `{tid, owner_pid,
+  base_priority, delta_priority, flags}` records.
+- `Windows.Thread.current_id()`, `open(tid[, {"access": ...}])`,
+  `close(handle)`, `suspend(handle)`, `resume(handle)`,
+  `wait(handle[, timeout_ms])`, `exit_code(handle)`, `priority(handle)`,
+  `set_priority(handle, priority)`, `context(handle)`, and
+  `set_context(handle, edits)`. `context` returns register values and
+  `set_context` applies register edits; context operations avoid suspending the
+  calling thread itself.
+- `Windows.Thread.create(start_address[, parameter][, options])` creates a
+  native thread in Nova's process and returns `{handle, thread_id, suspended}`.
+  Options: `stack_size` and `suspended`. `create_remote(process,
+  start_address[, parameter][, options])` calls `CreateRemoteThread` and
+  returns the same dictionary shape. The started address must point to native
+  code; Nova functions cannot be used as thread start routines.
+- `Windows.Inject.dll(target, dll_path[, {"timeout_ms": ms}])` starts
+  `LoadLibraryW` in the target process and returns `{success, exit_code,
+  thread_id, timed_out, module_base}`. `Windows.Inject.shellcode(target, bytes[,
+  options])` (also `Windows.Inject.code` and
+  `Windows.Process.inject_code` / `inject_shellcode`) allocates executable
+  memory with `VirtualAllocEx`, writes the bytes with `WriteProcessMemory`,
+  starts a remote thread, and returns `{address, thread_id, thread, exit_code,
+  timed_out, completed, freed}`. Options: `wait` (default false), `timeout_ms`,
+  `suspended`, `free`, `protection`, and `argument`. `Process.inject_dll` is an
+  alias for `Inject.dll`.
+- `Windows.Native.error_text([code])`, `last_error()`, and `set_last_error(code)`
+  access the Win32 error code and message table.
+
+### Memory
+
+`Windows.Memory.allocate(size)` reserves and commits up to 256 MiB in the Nova
+process and returns `{handle, size, address}`; `free(allocation)` releases it.
+The newer raw process-memory calls work on Nova's own address space when the
+leading process argument is omitted, or on a target process:
+
+- `alloc([process,] size[, protection])` returns a raw address;
+  `free([process,] address[, size])` releases the region when `size` is omitted
+  or zero, or decommits `size` bytes otherwise.
+- `read([process,] address, length)` and `write([process,] address, bytes)`
+  transfer raw bytes (lists of byte values). `flush([process,] address, size)`
+  flushes the instruction cache.
+- Typed accessors: `read_int8`, `read_uint8`, `read_int16`, `read_uint16`,
+  `read_int32`, `read_uint32`, `read_int64`, `read_uint64`, `read_float32`,
+  `read_float64`, with matching `write_*` functions (aliases `u8`, `u32`,
+  `u64`, `f32`, `f64` are also registered). Each takes
+  `([process,] address)` or `([process,] address, value)`.
+- `read_string([process,] address[, max_units])` and `write_string([process,]
+  address, text)` handle UTF-16 strings; `read_cstring` / `read_ascii` and
+  `write_cstring` / `write_ascii` handle single-byte strings.
+- `protect([process,] address, size, protection)` returns the previous
+  protection value. Protection accepts names such as `"readwrite"`, `"rw"`,
+  `"rwx"`, `"execute_read"`, or numeric page-protection constants.
+- `query([process,] address)` returns a region dictionary with `base`,
+  `allocation_base`, `end`, `size`, `state`, `protect`, `protection`, `kind`,
+  `readable`, `writable`, and `executable`; `regions([process][, filter])`
+  lists committed regions with optional filters (`readable`, `writable`,
+  `executable`, `anonymous`, `file_backed`, `image`).
+- `scan(process, pattern[, options])` and `scan_one(process, pattern[,
+  options])` search readable memory of an open `ProcessHandle`. Patterns are
+  byte lists, strings, or wildcard patterns; options include `start`, `size`,
+  `limit`, `module`, and the region filters above. `scan` returns a list of
+  addresses and `scan_one` returns the first address or `None`.
+- `Windows.Memory.info()` reports `page_size`, `allocation_granularity`, and
+  `active_processors`.
+
+### Libraries and typed native calls
+
+`Windows.Library.load(path)` loads a DLL into Nova's process and returns an
+opaque integer handle; it does not load into another process. `load_ex(path[,
+flags])` accepts raw flags, `"altered"`-style flag strings, or a boolean options
+dictionary (`datafile`, `altered`, `dont_resolve`, `dll_load_dir`,
+`default_dirs`). `has_export(handle, name_or_ordinal)`,
+`export_info(handle, name_or_ordinal)` (a `{name, address}` dictionary or
+`None` if absent), `exports(handle)` (entries with `name`, `ordinal`,
+`address`, `forwarder`), `address(handle, name_or_ordinal)` (returns `None` if
+absent), and `unload(handle)` inspect and release the library. Explicitly unload
+libraries when finished.
+
+DLL exports can be invoked with typed signatures:
+
+- `Windows.Library.call(handle, name_or_ordinal, signature, args)` resolves an
+  export in a loaded library and calls it.
+- `Windows.Native.call(address, signature, args)` calls an arbitrary address,
+  for example one obtained from `Windows.Library.address`,
+  `Windows.Process.export`, or `Windows.Process.module_base`.
+
+A signature has the form `"return_type(arg_type, ...)"`, for example
+`"int(int, str, str, uint)"`, `"uint()"`, or `"int(wstr)"`. `args` is a list of
+values matching the argument types. Supported type names include `void`,
+`bool`, `int8`/`uint8` (`byte`), `int16`/`uint16`, `int`/`int32`/`long`,
+`uint`/`uint32`, `int64`/`uint64`, `float`, `double`, `ptr`/`handle`/`address`,
+`str`/`wstr` (wide strings), and `cstr` (single-byte strings). Calls follow the
+x86_64 Windows calling convention with up to 16 arguments (four register
+arguments and remaining stack arguments) and support integer, float, and double
+returns. Non-finite float results and arguments, and `uint64` values beyond
+`i64::MAX`, are rejected. Typed calls are unavailable on non-x86_64 hosts.
+
+```nova
+get Windows
+kernel32 = Windows.Library.load("kernel32.dll")
+pid = Windows.Library.call(kernel32, "GetCurrentProcessId", "uint()", [])
+length = Windows.Library.call(kernel32, "lstrlenW", "int(wstr)", ["Nova"])
+Windows.Library.unload(kernel32)
+```
+
+### System, token, registry, window, and clipboard
+
+- `Windows.System.version()` returns `"major.minor.build"`; `version_info()`
+  returns `{major, minor, build, platform, service_pack, version}`;
+  `architecture()`, `processor_count()`, `memory_status()`, `computer_name()`,
+  `username()`, `tick_count()`, `is_debugger_present()`, and
+  `beep(frequency, duration)`. `environment()` with no argument returns all
+  environment values; `environment(name)` returns a string or `None`;
+  `set_environment(name[, value])` sets or (without a value) removes a
+  variable.
+- `Windows.Token.is_admin()`, `is_elevated()`, `enable_privilege(name)`,
+  `privileges()`, `integrity_level()` (`{rid, level, sid}`), and `user()`
+  (`{name, domain, sid, type}`) inspect the current process token.
+- `Windows.Registry` uses paths such as `"HKCU\\Software\\Example"` with the
+  standard root abbreviations (`HKCR`, `HKCU`, `HKLM`, `HKU`, `HKCC`):
+  `read(path, name)`, `read_all(path)`, `write(path, name, value[, type])`,
+  `create_key(path)`, `delete_value(path, name)`,
+  `delete_key(path[, recursive_or_options])`, `delete_key_empty(path)`,
+  `exists(path)`, `value_exists(path, name)`, `list_keys(path)`, and
+  `list_values(path)`. Types include string (`REG_SZ`), expanded string,
+  multi-string, DWORD, QWORD, binary, and none; without an explicit type the
+  type is inferred from the Nova value. `delete_key` is recursive by default
+  and also accepts `{"recursive": false}`.
+- `Windows.Window.list([options])` enumerates top-level windows (`all`,
+  `visible`, `pid` options) and returns dictionaries with `hwnd`, `title`,
+  `class`, `pid`, `thread_id`, `visible`, `enabled`, `minimized`, `maximized`,
+  `rect`, and `client_rect`. `find(text[, options])` returns one window
+  dictionary or `None`; `find_all(text[, options])` returns all matches;
+  `info(hwnd)`, `valid(hwnd)`, `title`, `class_name`, `pid`, `thread_id`,
+  `rect`, `client_rect`, `visible`, `enabled`, `minimized`, `maximized`,
+  `show`, `hide`, `minimize`, `maximize`, `restore`, `close`, `focus`,
+  `activate`, `move(hwnd, x, y, width, height)`, `set_title`, `text`,
+  `set_text`, `send`, `post`, `children`, `foreground()`, `message_box(text,
+  title[, options])`, `screen_size()`, `cursor_position()`, and
+  `set_cursor_position(x, y)` provide window inspection and desktop actions.
+  Window handles are raw integer HWND values.
+- `Windows.Clipboard.get_text()` and `set_text(text)` read and write Unicode
+  clipboard text.
+
+The legacy `Windows.Process` discovery functions (`current_id`, `current_name`,
+`list`, `info`, `find`, `find_all`) and `Windows.Thread.current_id()` remain
+available. Architecture detection uses `IsWow64Process2` when Windows provides
+it and falls back to `IsWow64Process`; when query access is denied or a process
+exits during enumeration, `architecture` is `None` and `architecture_error`
+describes the failure.
 
 ## Automation and drawing
 
@@ -270,14 +456,55 @@ matching PID; `Process.info(name_or_pid)` requires exactly one match;
 `Process.start(path)` or `Process.start(path, arguments)` launches a child
 without a shell and returns its PID. Arguments must be a `List[String]`.
 Listing uses PowerShell `Get-Process` on Windows and `ps` on Unix-like systems. Process
-metadata is limited to what these commands provide. Child output capture,
-waiting, graceful termination, and ownership handles are not implemented.
+metadata is limited to what these commands provide.
+
+Simple process lookup by executable name:
+
+- `Process.pid(name)` returns the PID as an `Int` when **exactly one** process
+  matches the (case-insensitive) name, and `none` when zero or multiple match.
+  Use `Process.pids(name)` when multiple matches are possible — it always
+  returns a `List[Int]` (empty when none). `Process.pid(pid)`/`Process.pids(pid)`
+  also accept a PID directly.
+- `Process.pids(name)` returns a `List[Int]` of every matching PID.
+- `Process.open(target)` opens a process by PID or name and returns a process
+  dictionary, or `none` when the process cannot be opened or the name does not
+  match exactly one process. The dictionary has `name`, `id`/`pid`, `running`,
+  plus `memory_info` and `close` callable methods. `Process.open` on Windows
+  opens the process with access sufficient for memory inspection and DLL
+  injection.
+- `Process.memory_info(target)` returns a dictionary with `working_set`,
+  `peak_working_set`, `pagefile_usage`, `peak_pagefile_usage`, `page_faults`,
+  and `pid` (Windows). `target` may be a PID or a process from `Process.open`.
+- `Process.close(target)` closes a process opened by `Process.open` (idempotent).
+  On Windows the handle is detached from the shared registry.
+- `Process.inject_dll(target, dll_path[, options])` injects a DLL into a process
+  (same behavior as `Windows.Inject.dll`). It returns `{success, exit_code,
+  thread_id, timed_out, module_base}`; `module_base` is the DLL's load address
+  inside the target. When the DLL loads, its `DllMain(DLL_PROCESS_ATTACH)` runs
+  *inside the target process*, so that is where your code executes. Requirements:
+  build the DLL for the target's architecture (x64 for current Spotify.exe), run
+  Nova at the same integrity/permission level as the target (elevate both if the
+  target is elevated), and be aware antivirus/AMSI may block injection.
+  `Process.kill`/`suspend`/`resume` terminate, suspend, or resume a process
+  (same as the corresponding `Windows.Process` functions).
+- A process object also supports the method form, so
+  `proc.memory_info()`, `proc.close()`, `proc.name`, `proc.id`, and
+  `proc.running` work directly.
+
+Multiple matches are never resolved arbitrarily: `Process.pid` and
+`Process.open` by name return `none` unless exactly one process matches, and
+`Process.pids` lists all of them so the caller can choose a PID. On non-Windows
+platforms `pid`/`pids`/`exists`/`list`/`find`/`info`/`start`/`is_running` work,
+while handle-based operations (`open`, `close`, `memory_info`, `inject_dll`,
+`kill`/`suspend`/`resume`) are Windows-only.
 
 `Program.list/find/info/exists` currently provide process-based application
 discovery only. They do not enumerate desktop windows, capture screens, or
 identify a visible window by title. `Program.view` and the `Window` module are
 not exposed until a consent-aware native window backend and capture lifecycle
-are implemented. No arbitrary process memory or termination API is provided.
+are implemented. For raw process memory manipulation (read/write arbitrary
+addresses, allocating remote memory, shellcode injection) use the `Windows`
+API namespace above.
 
 ## HTTP and Network
 

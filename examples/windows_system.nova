@@ -7,13 +7,26 @@ thread_id = Windows.Thread.current_id()
 architecture = Windows.System.architecture()
 processor_count = Windows.System.processor_count()
 system_info = Windows.Memory.info()
+version = Windows.System.version_info()
+memory = Windows.System.memory_status()
+physical_mib = int(memory["total_physical"] / 1048576)
+computer = Windows.System.computer_name()
+username = Windows.System.username()
+elevated = Windows.Token.is_elevated()
+integrity = Windows.Token.integrity_level()
 
 print("Process:", process_name, process_id)
-if current_process != None:
+if current_process:
     print("Detected architecture:", current_process.architecture)
 print("Thread:", thread_id)
 print("Architecture:", architecture)
 print("Processors:", processor_count)
 print("Page size:", system_info["page_size"])
+print("Windows:", version["version"], "build", version["build"])
+print("Physical memory (MiB):", physical_mib)
+print("Computer:", computer)
+print("User:", username)
+print("Elevated:", elevated)
+print("Integrity:", integrity["level"])
 
 stop

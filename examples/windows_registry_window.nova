@@ -1,0 +1,35 @@
+get Windows
+get Collections
+
+# Registry: create a temporary key under HKCU, then remove it recursively.
+current_pid = Windows.Process.current_id()
+path = "HKCU\\Software\\NovaExample-" + str(current_pid)
+Windows.Registry.create_key(path)
+Windows.Registry.write(path, "Greeting", "hello from Nova")
+Windows.Registry.write(path, "Count", 42)
+greeting = Windows.Registry.read(path, "Greeting")
+has_count = Windows.Registry.value_exists(path, "Count")
+values = Windows.Registry.list_values(path)
+print("Registry value:", greeting)
+print("Registry value exists:", has_count)
+print("Registry values:", Collections.len(values))
+
+# Window: query the desktop without creating any windows.
+screen = Windows.Window.screen_size()
+visible_windows = Windows.Window.list({"visible": true})
+missing = Windows.Window.find("Nova Missing Window Example")
+zero_valid = Windows.Window.valid(0)
+print("Screen:", screen["width"], "x", screen["height"])
+print("Visible titled windows:", Collections.len(visible_windows))
+print("Missing window:", missing)
+print("Zero is a valid window:", zero_valid)
+
+# Desktop actions are also available, for example:
+# Windows.Window.move(hwnd, 100, 100, 800, 600)
+# Windows.Window.set_title(hwnd, "New title")
+# Windows.Window.message_box("Done", "Nova", {"icon": "info"})
+
+Windows.Registry.delete_key(path)
+cleaned = Windows.Registry.exists(path)
+print("Registry key cleaned up:", cleaned)
+stop
