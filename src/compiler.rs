@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::ast::{
     AssignmentOperator, BinaryOperator, Expression, Program, Statement, UnaryOperator,
 };
-use crate::bytecode::{Chunk, IndexCompoundOperator, Instruction};
+use crate::bytecode::{Chunk, CatchCompiled, IndexCompoundOperator, Instruction, TryHandler};
 use crate::value::Value;
 
 #[derive(Default)]
@@ -11,6 +11,9 @@ pub struct Compiler {
     chunk: Chunk,
     loop_breaks: Vec<Vec<usize>>,
     function_depth: usize,
+    /// Lambda expressions awaiting body compilation after `stop`.
+    /// Each entry is (mangled name, parameters, body, define_function position).
+    lambdas: Vec<(String, Vec<String>, Box<Expression>, usize)>,
 }
 
 impl Compiler {
@@ -37,42 +40,104 @@ impl Compiler {
         // needs statement/declaration indexes here; cloning function bodies would
         // duplicate potentially large AST subtrees just to compile them later.
         let mut function_names = HashSet::new();
-        let mut functions = Vec::new();
+        let mut functions: Vec<(usize, usize)> = Vec::new();
+
+        // Class declarations whose method bodies must be compiled after `stop`.
+        // Each entry is (statement_index, define_class_position, method_info)
+        // where method_info is (mangled_name, parameters, define_function_position).
+        let mut classes: Vec<(usize, usize, Vec<(String, Vec<String>, usize)>)> = Vec::new();
 
         for (statement_index, statement) in program.statements.iter().enumerate() {
-            if let Statement::Function {
-                name, parameters, ..
-            } = statement.unlocated()
-            {
-                if !function_names.insert(name.as_str()) {
-                    return Err(format!("Function '{}' is defined more than once.", name));
+            match statement.unlocated() {
+                Statement::Function {
+                    name, parameters, ..
+                } => {
+                    if !function_names.insert(name.as_str()) {
+                        return Err(format!("Function '{}' is defined more than once.", name));
+                    }
+
+                    let mut parameter_names = HashSet::new();
+
+                    if parameters
+                        .iter()
+                        .any(|parameter| !parameter_names.insert(parameter.as_str()))
+                    {
+                        return Err(format!("Function '{}' has a duplicate parameter.", name));
+                    }
+
+                    // The declaration is patched after its function body is compiled.
+                    // Empty metadata avoids cloning the real name and parameter list twice.
+                    let declaration = self.chunk.write(Instruction::DefineFunction {
+                        name: String::new(),
+                        parameters: Vec::new(),
+                        entry_point: 0,
+                        end_point: 0,
+                    });
+
+                    functions.push((statement_index, declaration));
                 }
+                Statement::Class {
+                    name,
+                    methods,
+                    attributes,
+                } => {
+                    if !function_names.insert(name.as_str()) {
+                        return Err(format!("Class '{}' is defined more than once.", name));
+                    }
 
-                let mut parameter_names = HashSet::new();
+                    let mut method_declarations = Vec::new();
+                    for method in methods {
+                        let mangled = format!("{}.{}", name, method.name);
 
-                if parameters
-                    .iter()
-                    .any(|parameter| !parameter_names.insert(parameter.as_str()))
-                {
-                    return Err(format!("Function '{}' has a duplicate parameter.", name));
+                        let mut parameter_names = HashSet::new();
+                        if method
+                            .parameters
+                            .iter()
+                            .any(|parameter| !parameter_names.insert(parameter.as_str()))
+                        {
+                            return Err(format!(
+                                "Class '{}' has a duplicate parameter in method '{}'.",
+                                name, method.name
+                            ));
+                        }
+
+                        let declaration = self.chunk.write(Instruction::DefineFunction {
+                            name: String::new(),
+                            parameters: Vec::new(),
+                            entry_point: 0,
+                            end_point: 0,
+                        });
+
+                        method_declarations.push((mangled, method.parameters.clone(), declaration));
+                    }
+
+                    let mut compiled_attributes = Vec::new();
+                    for attribute in attributes {
+                        let value = self.constant_expression_to_value(&attribute.value)?;
+                        compiled_attributes.push((attribute.name.clone(), value));
+                    }
+
+                    let declaration = self.chunk.write(Instruction::DefineClass {
+                        name: name.to_string(),
+                        methods: methods
+                            .iter()
+                            .map(|method| (method.name.clone(), format!("{}.{}", name, method.name)))
+                            .collect(),
+                        attributes: compiled_attributes,
+                    });
+
+                    self.chunk.write(Instruction::StoreVariable(name.to_string()));
+
+                    classes.push((statement_index, declaration, method_declarations));
                 }
-
-                // The declaration is patched after its function body is compiled.
-                // Empty metadata avoids cloning the real name and parameter list twice.
-                let declaration = self.chunk.write(Instruction::DefineFunction {
-                    name: String::new(),
-                    parameters: Vec::new(),
-                    entry_point: 0,
-                    end_point: 0,
-                });
-
-                functions.push((statement_index, declaration));
+                _ => {}
             }
         }
 
         for statement in &program.statements {
-            if !matches!(statement.unlocated(), Statement::Function { .. }) {
-                self.compile_statement(statement, true)?;
+            match statement.unlocated() {
+                Statement::Function { .. } | Statement::Class { .. } => {}
+                _ => self.compile_statement(statement, true)?,
             }
         }
 
@@ -106,6 +171,78 @@ impl Compiler {
                 Instruction::DefineFunction {
                     name: name.clone(),
                     parameters: parameters.clone(),
+                    entry_point,
+                    end_point,
+                },
+            )?;
+
+            self.function_depth = 0;
+        }
+
+        // Compile class method bodies after `stop`, mirroring top-level functions.
+        for (statement_index, _define_class_position, method_declarations) in classes {
+            let (_name, methods, _attributes) = match program.statements[statement_index].unlocated() {
+                Statement::Class {
+                    name,
+                    methods,
+                    attributes,
+                } => (name, methods, attributes),
+                _ => {
+                    return Err("Internal compiler error: saved class index is invalid.".into());
+                }
+            };
+
+            for (method, (mangled, parameters, declaration)) in
+                methods.iter().zip(method_declarations.iter())
+            {
+                self.function_depth = 1;
+                self.loop_breaks.clear();
+
+                let entry_point = self.chunk.instruction_count();
+
+                for statement in &method.body {
+                    self.compile_statement(statement, false)?;
+                }
+
+                self.chunk.write(Instruction::Return { value_count: 0 });
+
+                let end_point = self.chunk.instruction_count();
+
+                self.chunk.patch(
+                    *declaration,
+                    Instruction::DefineFunction {
+                        name: mangled.clone(),
+                        parameters: parameters.clone(),
+                        entry_point,
+                        end_point,
+                    },
+                )?;
+
+                self.function_depth = 0;
+            }
+        }
+
+        // Compile lambda bodies after `stop`, mirroring top-level functions and
+        // class methods.
+        let lambdas: Vec<(String, Vec<String>, Box<Expression>, usize)> =
+            self.lambdas.drain(..).collect();
+        for (mangled, parameters, body, declaration) in lambdas {
+            self.function_depth = 1;
+            self.loop_breaks.clear();
+
+            let entry_point = self.chunk.instruction_count();
+
+            self.compile_expression(&body)?;
+
+            self.chunk.write(Instruction::Return { value_count: 1 });
+
+            let end_point = self.chunk.instruction_count();
+
+            self.chunk.patch(
+                declaration,
+                Instruction::DefineFunction {
+                    name: mangled,
+                    parameters,
                     entry_point,
                     end_point,
                 },
@@ -223,6 +360,21 @@ impl Compiler {
                 else_body,
             } => self.compile_if(condition, body, elif_branches, else_body.as_deref())?,
 
+            Statement::Try {
+                body,
+                catches,
+                finally_body,
+            } => self.compile_try(body, catches, finally_body.as_deref())?,
+
+            Statement::Raise { value, category } => self.compile_raise(value, category.as_deref())?,
+
+            Statement::Class { name, .. } => {
+                return Err(format!(
+                    "Class '{}' must be declared at the top level.",
+                    name
+                ));
+            }
+
             Statement::Loop { settings, body } => self.compile_loop(settings, body)?,
 
             Statement::Function { name, .. } => {
@@ -290,10 +442,16 @@ impl Compiler {
                 member,
                 value,
             } => {
+                // Index assignment where the index is the member name: this
+                // handles both `obj.attr = value` (instance attributes) and
+                // module member assignment.
+                let index = self.chunk.add_constant(Value::String(member.clone()));
+                self.chunk
+                    .write(Instruction::LoadConstant(index));
                 self.compile_expression(value)?;
-                self.chunk.write(Instruction::StoreModuleMember {
-                    module: object.clone(),
-                    member: member.clone(),
+                self.chunk.write(Instruction::IndexSet {
+                    name: object.clone(),
+                    index_count: 1,
                 });
             }
 
@@ -351,6 +509,93 @@ impl Compiler {
         }
 
         Ok(())
+    }
+
+    fn compile_try(
+        &mut self,
+        body: &[Statement],
+        catches: &[crate::ast::CatchClause],
+        finally_body: Option<&[Statement]>,
+    ) -> Result<(), String> {
+        let handler_index = self.chunk.handlers.len();
+        self.chunk.handlers.push(TryHandler::default());
+
+        let try_start = self.chunk.write(Instruction::TryBegin(handler_index));
+        self.compile_block(body)?;
+        let try_end = self.chunk.instruction_count();
+        let normal_jump = self.chunk.write(Instruction::Jump(usize::MAX));
+
+        let mut catch_jumps = Vec::new();
+        let mut compiled_catches = Vec::new();
+        for clause in catches {
+            let body_ip = self.chunk.instruction_count();
+            self.compile_block(&clause.body)?;
+            compiled_catches.push(CatchCompiled {
+                category: clause.category.clone(),
+                variable: clause.variable.clone(),
+                body: body_ip,
+            });
+            catch_jumps.push(self.chunk.write(Instruction::Jump(usize::MAX)));
+        }
+
+        let convergence = self.chunk.instruction_count();
+        if finally_body.is_some() {
+            if let Some(finally) = finally_body {
+                self.compile_block(finally)?;
+            }
+            self.chunk.write(Instruction::FinallyEnd);
+        }
+        self.chunk.write(Instruction::TryEnd(handler_index));
+        let after = self.chunk.instruction_count();
+
+        self.chunk.patch(normal_jump, Instruction::Jump(convergence))?;
+        for jump in catch_jumps {
+            self.chunk.patch(jump, Instruction::Jump(convergence))?;
+        }
+
+        self.chunk.handlers[handler_index] = TryHandler {
+            catches: compiled_catches,
+            finally: if finally_body.is_some() {
+                Some(convergence)
+            } else {
+                None
+            },
+            after,
+            try_start,
+            try_end,
+        };
+        Ok(())
+    }
+
+    fn compile_raise(
+        &mut self,
+        value: &Expression,
+        category: Option<&str>,
+    ) -> Result<(), String> {
+        self.compile_expression(value)?;
+        if let Some(category) = category {
+            let index = self.chunk.add_constant(Value::String(category.to_string()));
+            self.chunk.write(Instruction::LoadConstant(index));
+        } else {
+            self.chunk.write(Instruction::LoadNone);
+        }
+        self.chunk.write(Instruction::Raise);
+        Ok(())
+    }
+
+    /// Evaluates an expression that must be a compile-time constant, used for
+    /// class-level attributes.
+    fn constant_expression_to_value(&self, expression: &Expression) -> Result<Value, String> {
+        match expression.unlocated() {
+            Expression::Integer(value) => Ok(Value::Int(*value)),
+            Expression::Float(value) => Ok(Value::Float(*value)),
+            Expression::String(value) => Ok(Value::String(value.clone())),
+            Expression::Boolean(value) => Ok(Value::Bool(*value)),
+            Expression::None => Ok(Value::None),
+            _ => Err(format!(
+                "Class attribute must be a constant value, received a non-constant expression."
+            )),
+        }
     }
 
     fn compile_loop(
@@ -543,6 +788,29 @@ impl Compiler {
                     name: name.clone(),
                     argument_count: arguments.len(),
                 });
+            }
+
+            Expression::Lambda {
+                parameters,
+                body,
+            } => {
+                let mangled = format!("__lambda_{}", self.lambdas.len());
+
+                let declaration = self.chunk.write(Instruction::DefineFunction {
+                    name: String::new(),
+                    parameters: Vec::new(),
+                    entry_point: 0,
+                    end_point: 0,
+                });
+
+                self.lambdas.push((
+                    mangled.clone(),
+                    parameters.clone(),
+                    body.clone(),
+                    declaration,
+                ));
+
+                self.chunk.write(Instruction::MakeClosure { function: mangled });
             }
         }
 

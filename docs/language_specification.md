@@ -518,7 +518,94 @@ Dictionary equality ignores insertion order and compares keys and values
 recursively, while value equality remains type-sensitive. Missing dictionary
 reads and invalid list indexes produce runtime errors.
 
-# 9. Standard Library
+# 9. Classes and Objects
+
+Nova supports classes and objects with Python-inspired syntax. Classes are
+declared at the top level and may contain methods and constant attributes.
+
+## 9.1 Class Declaration
+
+    class Player:
+        max_health = 100
+
+        function init(self, name, health):
+            self.name = name
+            self.health = health
+
+        function take_damage(self, amount):
+            self.health = self.health - amount
+
+        function get_health(self):
+            return(self.health)
+
+A class body contains `function` declarations (methods) and optional constant
+attribute assignments. Class attributes are shared by all instances.
+
+## 9.2 Instantiation and Constructors
+
+A class is instantiated by calling it as a function. If an `init` method is
+defined, it runs automatically with the new instance passed as `self`:
+
+    player = Player("Alex", 100)
+    player.take_damage(25)
+    print(player.name)        # Alex
+    print(player.get_health()) # 75
+
+The first method parameter is conventionally named `self` and receives the
+instance. Calling a constructor with the wrong number of arguments produces an
+arity error.
+
+## 9.3 Instance Attributes and Methods
+
+Instance attributes are read and written through `self.attribute`. Each
+instance maintains independent attribute storage:
+
+    class Counter:
+        function init(self):
+            self.count = 0
+
+        function increment(self):
+            self.count = self.count + 1
+            return(self.count)
+
+    a = Counter()
+    b = Counter()
+    a.increment()
+    a.increment()
+    # a.count == 2, b.count == 0
+
+Methods can access and modify instance state through `self`, and can call other
+methods on the same instance.
+
+## 9.4 Method Binding
+
+Dotted method calls (`obj.method(args)`) automatically pass the receiver
+instance as the first argument (`self`). Accessing a method without calling it
+produces a bound method value that retains its instance:
+
+    inc = counter.increment
+    inc()
+    inc()
+
+## 9.5 Errors
+
+Reading a missing attribute or calling a missing method produces a runtime
+error:
+
+    print(player.unknown)   # error: no attribute 'unknown'
+    player.unknown()        # error: no method 'unknown'
+
+Exceptions raised inside methods propagate through the call stack and can be
+caught by `try`/`catch`.
+
+## 9.6 Limitations
+
+Nova does not yet support inheritance, metaclasses, decorators, or class
+attribute assignment through the class name outside the class body. Class
+instances use shared internal attribute storage, so instances copied across
+module boundaries may not reflect later mutations.
+
+# 10. Standard Library
 
 Nova provides built-in modules through the `get` and `from … get` forms.
 
@@ -549,17 +636,17 @@ Other planned modules include:
 | `System` | Operating system functionality |
 | `Network` | Networking functionality |
 
-# 10. Implementation Status and Future Development
+# 11. Implementation Status and Future Development
 
 Nova currently has a Rust lexer, parser, bytecode compiler, virtual machine, and
 command-line runner. It also retains a partial AST runtime helper. The compiler
 and VM are the complete primary execution path. Cargo package version `0.1.0`
 is separate from this specification's design revision `0.2`.
 
-Planned development includes native extensions, object-oriented programming,
-distribution packages, and measured performance improvements. UI support
-exists in an experimental Windows-only form; see the roadmap for its current
-boundaries.
+Planned development includes native extensions, distribution packages, and
+measured performance improvements. Classes and objects are implemented; see
+section 9. UI support exists in an experimental Windows-only form; see the
+roadmap for its current boundaries.
 
 The specification will evolve as additional language-design decisions are made.
 

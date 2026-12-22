@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  # Baked into the release binary at build time (build.rs) so it knows where to
+  # check for updates and which key to trust. Override with repo variables as needed.
+  NOVA_UPDATE_MANIFEST_URL: ${{ vars.NOVA_UPDATE_MANIFEST_URL || 'https://OFFICIAL_RELEASE_URL/manifest.json' }}
+  NOVA_UPDATE_PUBKEY: ${{ secrets.NOVA_UPDATE_PUBKEY }}
+  NOVA_SIGNING_KEY: ${{ secrets.NOVA_SIGNING_KEY }}
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Test
+        run: cargo test --locked
+
+  package:
+    name: Package & publish
+    needs: test
+    runs-on: windows-latest
+    # Stable releases require intentional approval: configure a GitHub Environment
+    # named "release" with required reviewers (Settings > Environments). The job
+    # will wait for approval before building/publishing.
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test (Windows)
+        run: cargo test --locked
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Package & sign
+        shell: pwsh
+        run: |
+          .\packaging\package.ps1 -Version ${{ steps.ver.outputs.version }} -Channel stable -PackageUrl "${{ env.NOVA_UPDATE_MANIFEST_URL -replace '/manifest.json$','/Nova-${{ steps.ver.outputs.version }}-windows-x64.zip' }}" -SignKeyEnv NOVA_SIGNING_KEY
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          winget install --id JRSoftware.InnoSetup -e --accept-package-agreements --accept-source-agreements
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          .\packaging\build-installer.ps1 -Version ${{ steps.ver.outputs.version }} -SkipBuild -OutputDir dist
+
+      - name: Add installer hash to SHA256SUMS
+        shell: pwsh
+        run: |
+          $sha = (Get-FileHash dist\Nova-Setup-x64.exe -Algorithm SHA256).Hash.ToLower()
+          "$sha  Nova-Setup-x64.exe" | Add-Content dist/SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-release-${{ steps.ver.outputs.version }}
+          path: |
+            dist/Nova-*-windows-x64.zip
+            dist/Nova-Setup-x64.exe
+            dist/manifest.json
+            dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" `
+            --title "Nova v$v" `
+            --notes "Nova v$v ($($env:RUNNER_OS)). See SHA256SUMS." `
+            dist/Nova-*-windows-x64.zip dist/Nova-Setup-x64.exe dist/manifest.json dist/SHA256SUMS
+
+      - name: Publish manifest to update endpoint
+        shell: pwsh
+        env:
+          MANIFEST_URL: ${{ env.NOVA_UPDATE_MANIFEST_URL }}
+        run: |
+          if (-not $env:MANIFEST_URL -or $env:MANIFEST_URL -like "*OFFICIAL_RELEASE_URL*") {
+            Write-Warning "NOVA_UPDATE_MANIFEST_URL not configured; skipping manifest publish."
+            exit 0
+          }
+          $base = $env:MANIFEST_URL -replace '/manifest\.json$',''
+          $zip = Get-ChildItem dist/Nova-*-windows-x64.zip | Select-Object -First 1
+          # Rewrite the manifest package_url to the real location, then sign is
+          # already done; publish manifest + package to the update endpoint.
+          $m = Get-Content dist/manifest.json -Raw | ConvertFrom-Json
+          $m.package_url = "$base/$($zip.Name)"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText("dist/manifest.json", ($m | ConvertTo-Json -Depth 4), $utf8NoBom)
+          # Re-sign after rewriting package_url so the published manifest is valid.
+          & target\release\nova-sign.exe dist/manifest.json --key $env:NOVA_SIGNING_KEY
+          Invoke-RestMethod -Uri "$env:MANIFEST_URL" -Method Put -InFile dist/manifest.json -ContentType application/json
+          Invoke-RestMethod -Uri "$base/$($zip.Name)" -Method Put -InFile $zip.FullName -ContentType application/octet-stream

@@ -1,3 +1,9 @@
 hello.nova
 target/
 dllinject.nova
+dist/
+dist_test/
+stage-*/
+nova-stage-tmp/
+nova-backup-tmp/
+.gitignore

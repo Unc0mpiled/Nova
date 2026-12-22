@@ -585,9 +585,16 @@ impl Lexer {
             "delay" => TokenKind::Delay,
 
             "function" => TokenKind::Function,
+            "lambda" => TokenKind::Lambda,
+            "class" => TokenKind::Class,
             "return" => TokenKind::Return,
             "break" => TokenKind::Break,
             "stop" => TokenKind::Stop,
+
+            "try" => TokenKind::Try,
+            "catch" => TokenKind::Catch,
+            "finally" => TokenKind::Finally,
+            "raise" => TokenKind::Raise,
 
             "get" => TokenKind::Get,
             "from" => TokenKind::From,

@@ -53,6 +53,12 @@ pub enum Instruction {
     JumpIfFalse(usize),
     JumpIfTrue(usize),
 
+    // Exception handling
+    TryBegin(usize),
+    TryEnd(usize),
+    Raise,
+    FinallyEnd,
+
     // ========================================================
     // LOOPS
     // ========================================================
@@ -74,9 +80,19 @@ pub enum Instruction {
         end_point: usize,
     },
 
+    DefineClass {
+        name: String,
+        methods: Vec<(String, String)>,
+        attributes: Vec<(String, Value)>,
+    },
+
     CallFunction {
         name: String,
         argument_count: usize,
+    },
+
+    MakeClosure {
+        function: String,
     },
 
     Return {
@@ -155,6 +171,24 @@ pub enum IndexCompoundOperator {
 // BYTECODE CHUNK
 // ============================================================
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchCompiled {
+    pub category: Option<String>,
+    pub variable: Option<String>,
+    pub body: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TryHandler {
+    pub catches: Vec<CatchCompiled>,
+    /// IP of the `finally` block (convergence), or None.
+    pub finally: Option<usize>,
+    /// IP immediately after the try statement (after TryEnd).
+    pub after: usize,
+    pub try_start: usize,
+    pub try_end: usize,
+}
+
 /// Stores the compiled instructions and constants of a Nova program.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
@@ -167,6 +201,9 @@ pub struct Chunk {
     /// Source locations for instructions, used to annotate runtime errors.
     pub locations: Vec<Option<SourceLocation>>,
 
+    /// Exception handlers, indexed by the operand of `TryBegin`.
+    pub handlers: Vec<TryHandler>,
+
     current_location: Option<SourceLocation>,
 }
 
@@ -177,6 +214,7 @@ impl Chunk {
             instructions: Vec::new(),
             constants: Vec::new(),
             locations: Vec::new(),
+            handlers: Vec::new(),
             current_location: None,
         }
     }

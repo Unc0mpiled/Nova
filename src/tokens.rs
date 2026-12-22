@@ -17,6 +17,8 @@ pub enum TokenKind {
     Repeat,
     Delay,
     Function,
+    Lambda,
+    Class,
     Return,
     Break,
     Stop,
@@ -71,6 +73,12 @@ pub enum TokenKind {
     Newline,
     Indent,
     Dedent,
+
+    // Exceptions
+    Try,
+    Catch,
+    Finally,
+    Raise,
 
     // End of source code
     Eof,

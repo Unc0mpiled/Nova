@@ -1,0 +1,9 @@
+try:
+    try:
+        raise "Inner error"
+    catch error:
+        print("Handled inner error")
+
+catch error:
+    print("Outer error:", error)
+stop

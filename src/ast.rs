@@ -80,7 +80,47 @@ pub enum Statement {
         value: Expression,
     },
 
+    Try {
+        body: Vec<Statement>,
+        catches: Vec<CatchClause>,
+        finally_body: Option<Vec<Statement>>,
+    },
+
+    Raise {
+        value: Expression,
+        category: Option<String>,
+    },
+
+    Class {
+        name: String,
+        methods: Vec<ClassMethod>,
+        attributes: Vec<ClassAttribute>,
+    },
+
     Stop,
+}
+
+/// A method defined inside a class body.
+#[derive(Debug, Clone)]
+pub struct ClassMethod {
+    pub name: String,
+    pub parameters: Vec<String>,
+    pub body: Vec<Statement>,
+}
+
+/// An attribute defined directly on a class (shared by all instances).
+#[derive(Debug, Clone)]
+pub struct ClassAttribute {
+    pub name: String,
+    pub value: Expression,
+}
+
+/// A single `catch` clause. `category == None` is the catch-all handler.
+#[derive(Debug, Clone)]
+pub struct CatchClause {
+    pub category: Option<String>,
+    pub variable: Option<String>,
+    pub body: Vec<Statement>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +189,11 @@ pub enum Expression {
     Call {
         name: String,
         arguments: Vec<Expression>,
+    },
+
+    Lambda {
+        parameters: Vec<String>,
+        body: Box<Expression>,
     },
 
     Grouped(Box<Expression>),

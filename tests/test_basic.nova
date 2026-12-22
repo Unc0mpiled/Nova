@@ -1,0 +1,5 @@
+try:
+    x = 10 / 0
+catch error:
+    print("caught:", error)
+stop

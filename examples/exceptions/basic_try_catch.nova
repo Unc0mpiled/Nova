@@ -1,0 +1,6 @@
+try:
+    result = 10 / 0
+catch error:
+    print("An error occurred:")
+    print(error)
+stop

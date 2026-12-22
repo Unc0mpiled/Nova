@@ -85,6 +85,62 @@ Functions may return multiple values:
 When multiple values are stored in one variable, Nova represents them as a
 list.
 
+## Classes
+
+Classes are declared at the top level. A class body contains `function`
+declarations (methods) and optional constant attribute assignments:
+
+    class Player:
+        max_health = 100
+
+        function init(self, name, health):
+            self.name = name
+            self.health = health
+
+        function take_damage(self, amount):
+            self.health = self.health - amount
+
+        function get_health(self):
+            return(self.health)
+
+A class is instantiated by calling it as a function. The `init` method, if
+defined, runs automatically with the new instance passed as `self`:
+
+    player = Player("Alex", 100)
+    player.take_damage(25)
+    print(player.name)        # Alex
+    print(player.get_health()) # 75
+
+The first method parameter is conventionally named `self` and receives the
+instance. Instance attributes are read and written through `self.attribute`.
+Each instance maintains independent attribute storage; class attributes
+declared in the class body are shared by all instances.
+
+    class Counter:
+        function init(self):
+            self.count = 0
+
+        function increment(self):
+            self.count = self.count + 1
+            return(self.count)
+
+    a = Counter()
+    b = Counter()
+    a.increment()
+    a.increment()
+    # a.count == 2, b.count == 0
+
+Missing attributes and methods produce runtime errors:
+
+    print(player.unknown)   # error: no attribute 'unknown'
+    player.unknown()        # error: no method 'unknown'
+
+Calling a constructor with the wrong number of arguments produces an arity
+error. Methods can raise exceptions that are caught by `try`/`catch`.
+
+Classes work with functions, imports, collections, and exception handling.
+See `examples/classes.nova` for a runnable example.
+
 ## Collections
 
 List and dictionary literals support nested indexing and mutation:
@@ -149,3 +205,100 @@ On Windows, `get Windows` imports nested native namespaces such as
 `Windows.Registry`, `Windows.Window`, and `Windows.System`; see
 [the standard library guide](standard_library.md) for supported calls and
 platform limitations.
+
+## Exceptions
+
+Nova provides exception handling with `try`, `catch`, `finally`, and `raise`.
+An exception is a runtime error that interrupts normal flow and transfers
+control to the nearest matching handler.
+
+Runtime errors such as division by zero, invalid type operations, invalid
+indexing, missing dictionary keys, failed file access, invalid function
+arguments, and explicitly raised errors can all be caught. Uncaught exceptions
+still produce an error message and a non-successful exit code.
+
+### try/catch
+
+```nova
+try:
+    result = 10 / 0
+catch error:
+    print("An error occurred:")
+    print(error)
+```
+
+The catch block runs only when an exception is raised inside the matching `try`
+block. The catch variable (here `error`) is bound to a useful representation of
+the error (its message) and is scoped to the catch block.
+
+### Catch without a variable
+
+```nova
+try:
+    risky_operation()
+catch:
+    print("Something went wrong.")
+```
+
+### Catch with a category
+
+A catch clause may match only errors of a given category:
+
+```nova
+try:
+    result = 10 / 0
+catch "division_by_zero" as e:
+    print("division by zero:", e)
+catch error:
+    print("other error:", error)
+```
+
+Only the nearest matching handler handles an exception; an error handled by an
+inner catch does not propagate to an outer catch.
+
+### finally
+
+A `finally` block runs exactly once when leaving a `try`/`catch` construct,
+whether the try block succeeds, throws a caught exception, throws an uncaught
+exception, or returns from a function.
+
+```nova
+try:
+    print("Starting operation")
+catch error:
+    print(error)
+finally:
+    print("Cleanup completed")
+```
+
+If the `finally` block itself raises while another exception is propagating,
+the `finally` exception takes precedence.
+
+### raise
+
+```nova
+raise "Something went wrong"
+```
+
+Errors can also carry a category:
+
+```nova
+function validate(value):
+    if value < 0:
+        raise "Value cannot be negative" as "validation_error"
+
+    return value
+```
+
+Exceptions raised inside a function propagate through the call stack and can be
+caught by an enclosing `try`/`catch`, including outside the function that
+raised them.
+
+### Limitations
+
+Typed catches (`catch "category" as e`) rely on error-category strings and are
+best-effort; general `catch error:` / `catch:` handlers match any error.
+Process termination and unrecoverable internal failures are not converted into
+ordinary catchable exceptions.
+
+See `examples/exceptions/` for runnable examples.

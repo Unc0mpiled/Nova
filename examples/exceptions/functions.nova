@@ -1,0 +1,8 @@
+function divide(a, b):
+    return a / b
+
+try:
+    result = divide(10, 0)
+catch "division_by_zero" as e:
+    print("caught in main:", e)
+stop

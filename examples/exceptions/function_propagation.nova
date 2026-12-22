@@ -1,0 +1,11 @@
+function inner():
+    raise "Failure inside inner"
+
+function outer():
+    inner()
+
+try:
+    outer()
+catch error:
+    print(error)
+stop

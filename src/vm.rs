@@ -10,12 +10,14 @@ use crate::bytecode::{Chunk, IndexCompoundOperator, Instruction};
 use crate::runtime::{apply_binary, apply_unary};
 use crate::tokens::SourceLocation;
 use crate::ui::{UiCallback, UiRuntime};
-use crate::value::{NativeFunction, Value, normalize_dictionary};
+use crate::value::{Function, NativeFunction, Value, normalize_dictionary};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmError {
     message: String,
     location: Option<SourceLocation>,
+    category: String,
+    file: Option<String>,
 }
 
 impl VmError {
@@ -23,7 +25,14 @@ impl VmError {
         Self {
             message: message.into(),
             location: None,
+            category: "runtime_error".to_string(),
+            file: None,
         }
+    }
+
+    fn with_category(mut self, category: impl Into<String>) -> Self {
+        self.category = category.into();
+        self
     }
 
     fn with_location(mut self, location: Option<SourceLocation>) -> Self {
@@ -33,8 +42,23 @@ impl VmError {
         self
     }
 
+    fn with_file(mut self, file: impl Into<String>) -> Self {
+        if self.file.is_none() {
+            self.file = Some(file.into());
+        }
+        self
+    }
+
     pub fn location(&self) -> Option<SourceLocation> {
         self.location
+    }
+
+    pub fn category(&self) -> &str {
+        &self.category
+    }
+
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
     }
 }
 
@@ -48,6 +72,9 @@ impl fmt::Display for VmError {
                 location.line, location.column
             )?;
         }
+        if let Some(file) = &self.file {
+            write!(formatter, " (file: {})", file)?;
+        }
         Ok(())
     }
 }
@@ -55,10 +82,12 @@ impl fmt::Display for VmError {
 impl std::error::Error for VmError {}
 
 #[derive(Debug, Clone)]
-struct Function {
-    parameters: Vec<String>,
-    entry_point: usize,
-    end_point: usize,
+struct ClassDef {
+    name: String,
+    /// Method name -> source function reference (module is the class name).
+    methods: HashMap<String, Value>,
+    /// Class-level attributes.
+    attributes: HashMap<String, Value>,
 }
 
 #[derive(Clone)]
@@ -72,6 +101,7 @@ struct SourceModule {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum ModuleState {
     Initializing,
     Ready(SourceModule),
@@ -84,6 +114,13 @@ struct CallFrame {
     loop_base: usize,
     end_point: usize,
     ui_callback: bool,
+    /// When set, this frame is a class constructor and `perform_return`
+    // returns the newly constructed instance instead of the constructor's
+    // own return value.
+    constructor_instance: Option<Value>,
+    /// The closure environment that was active before this frame was entered,
+    /// so it can be restored when the frame returns (nested closures).
+    closure_env: Option<Arc<Mutex<HashMap<String, Value>>>>,
 }
 
 #[derive(Debug)]
@@ -91,6 +128,43 @@ struct LoopFrame {
     iterations: u64,
     max_iterations: Option<u64>,
     delay: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandlerPhase {
+    Normal,
+    Catch,
+    Finally,
+}
+
+struct HandlerFrame {
+    index: usize,
+    /// None for the top-level frame, otherwise the index into `call_frames`.
+    call_frame: Option<usize>,
+    try_start: usize,
+    try_end: usize,
+    phase: HandlerPhase,
+    /// Stack/locals/loops bases captured at TryBegin, used to reset the frame
+    /// when entering a catch or finally.
+    stack_base: usize,
+    locals_len: usize,
+    loops_len: usize,
+    /// Catch variable and its previous value, for scoped restore.
+    bound_variable: Option<(String, Option<Value>)>,
+}
+
+#[derive(Debug, Clone)]
+enum FinallyAction {
+    Return(Vec<Value>),
+    Break(usize),
+}
+
+struct PendingFinally {
+    action: FinallyAction,
+    /// Handler indices for the current frame with a finally, innermost first.
+    handlers: Vec<usize>,
+    next: usize,
+    current: usize,
 }
 
 /// Executes Nova bytecode with a value stack, global variables, function
@@ -101,7 +175,7 @@ pub struct Vm {
     stack: Vec<Value>,
     globals: HashMap<String, Value>,
     imported_names: HashSet<String>,
-    locals: Vec<HashMap<String, Value>>,
+    locals: Vec<Arc<Mutex<HashMap<String, Value>>>>,
     functions: HashMap<String, Function>,
     call_frames: Vec<CallFrame>,
     loops: Vec<LoopFrame>,
@@ -114,6 +188,20 @@ pub struct Vm {
     source_cache: Arc<Mutex<HashMap<PathBuf, ModuleState>>>,
     import_chain: Arc<Mutex<Vec<PathBuf>>>,
     single_call: bool,
+    /// Captured environment for the currently executing closure, if any.
+    /// Used for lexical closure variable capture and mutation.
+    closure_env: Option<Arc<Mutex<HashMap<String, Value>>>>,
+    // Exception handling state.
+    handlers: Vec<HandlerFrame>,
+    current_error: Option<VmError>,
+    caught: bool,
+    pending_finally: Option<PendingFinally>,
+    current_finally_handler: Option<usize>,
+    pending_redispatch: Option<(VmError, usize)>,
+    fatal_error: Option<VmError>,
+    call_site: usize,
+    /// Class definitions registered in this VM, keyed by class name.
+    classes: HashMap<String, ClassDef>,
 }
 
 impl Vm {
@@ -148,7 +236,18 @@ impl Vm {
             project_root,
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             import_chain: Arc::new(Mutex::new(Vec::new())),
-            single_call: false,
+    single_call: false,
+    /// Captured environment for the currently executing closure, if any.
+    closure_env: None,
+    handlers: Vec::new(),
+            current_error: None,
+            caught: false,
+            pending_finally: None,
+            current_finally_handler: None,
+            pending_redispatch: None,
+            fatal_error: None,
+            call_site: 0,
+            classes: HashMap::new(),
         }
     }
 
@@ -193,9 +292,27 @@ impl Vm {
 
                 self.ip += 1;
 
-                self.execute(instruction).map_err(|error| {
-                    error.with_location(self.chunk.source_location(instruction_ip))
-                })?;
+                if let Some(fatal) = self.fatal_error.take() {
+                    return Err(fatal);
+                }
+
+                match self.execute(instruction) {
+                    Ok(()) => {}
+                    Err(mut error) => {
+                        if error.location().is_none() {
+                            error = error.with_location(self.chunk.source_location(instruction_ip));
+                        }
+                        if error.file().is_none() {
+                            if let Some(file) = &self.current_file {
+                                error = error.with_file(file.display().to_string());
+                            }
+                        }
+                        match self.handle_error(error, instruction_ip) {
+                            Ok(()) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
             }
 
             match self.ui.wait_for_callback().map_err(VmError::new)? {
@@ -224,12 +341,14 @@ impl Vm {
 
         let stack_base = self.stack.len();
 
-        let locals = function
-            .parameters
-            .iter()
-            .cloned()
-            .zip(callback.arguments)
-            .collect();
+        let locals = Arc::new(Mutex::new(
+            function
+                .parameters
+                .iter()
+                .cloned()
+                .zip(callback.arguments)
+                .collect(),
+        ));
 
         self.call_frames.push(CallFrame {
             return_ip: self.ip,
@@ -237,6 +356,8 @@ impl Vm {
             loop_base: self.loops.len(),
             end_point: function.end_point,
             ui_callback: true,
+            constructor_instance: None,
+            closure_env: None,
         });
 
         self.locals.push(locals);
@@ -307,6 +428,55 @@ impl Vm {
                 }
             }
 
+            Instruction::TryBegin(index) => {
+                let meta = &self.chunk.handlers[index];
+                let call_frame = if self.call_frames.is_empty() {
+                    None
+                } else {
+                    Some(self.call_frames.len() - 1)
+                };
+                self.handlers.push(HandlerFrame {
+                    index,
+                    call_frame,
+                    try_start: meta.try_start,
+                    try_end: meta.try_end,
+                    phase: HandlerPhase::Normal,
+                    stack_base: self.stack.len(),
+                    locals_len: self.locals.len(),
+                    loops_len: self.loops.len(),
+                    bound_variable: None,
+                });
+            }
+
+            Instruction::TryEnd(index) => {
+                if let Some(position) = self.handlers.iter().position(|handler| handler.index == index)
+                {
+                    let handler = self.handlers.remove(position);
+                    if let Some((variable, previous)) = handler.bound_variable {
+                        match previous {
+                            Some(value) => {
+                                self.frame_set(handler.call_frame, &variable, value)
+                            }
+                            None => self.frame_delete(handler.call_frame, &variable),
+                        }
+                    }
+                }
+            }
+
+            Instruction::Raise => {
+                let category = self.pop("raise")?;
+                let value = self.pop("raise")?;
+                let category = match category {
+                    Value::String(category) => category,
+                    Value::None => "user_error".to_string(),
+                    other => other.to_string_value(),
+                };
+                let message = value.to_string_value();
+                return Err(VmError::new(message).with_category(category));
+            }
+
+            Instruction::FinallyEnd => return self.finish_finally(),
+
             Instruction::LoopStart => self.loops.push(LoopFrame {
                 iterations: 0,
                 max_iterations: None,
@@ -374,6 +544,10 @@ impl Vm {
             }
 
             Instruction::Break(target) => {
+                if self.begin_pending_finally(FinallyAction::Break(target)) {
+                    return Ok(());
+                }
+
                 let loop_base = self.call_frames.last().map_or(0, |frame| frame.loop_base);
 
                 if self.loops.len() <= loop_base {
@@ -407,12 +581,87 @@ impl Vm {
                 );
             }
 
+            Instruction::DefineClass {
+                name,
+                methods,
+                attributes,
+            } => {
+                let mut method_table = HashMap::new();
+                for (method_name, mangled) in &methods {
+                    if !self.functions.contains_key(mangled) {
+                        return Err(VmError::new(format!(
+                            "Method '{}' of class '{}' is not defined.",
+                            method_name, name
+                        )));
+                    }
+                    method_table.insert(
+                        method_name.clone(),
+                        Value::SourceFunction {
+                            module: name.clone(),
+                            name: mangled.clone(),
+                        },
+                    );
+                }
+
+                let mut attribute_table = HashMap::new();
+                for (attribute_name, value) in &attributes {
+                    attribute_table.insert(attribute_name.clone(), value.clone());
+                }
+
+                self.classes.insert(
+                    name.clone(),
+                    ClassDef {
+                        name: name.clone(),
+                        methods: method_table,
+                        attributes: attribute_table,
+                    },
+                );
+
+                self.stack.push(Value::ClassReference(name));
+            }
+
+            Instruction::MakeClosure { function } => {
+                let func = self
+                    .functions
+                    .get(&function)
+                    .cloned()
+                    .ok_or_else(|| {
+                        VmError::new(format!("Undefined function '{}'.", function))
+                    })?;
+
+                // Capture the current lexical environment: the outer closure
+                // environment (if any) overlaid with the current locals.
+                let captured = if let Some(env) = &self.closure_env {
+                    env.clone()
+                } else if let Some(locals) = self.locals.last() {
+                    locals.clone()
+                } else {
+                    Arc::new(Mutex::new(HashMap::new()))
+                };
+
+                if let Some(locals) = self.locals.last() {
+                    let mut captured_guard = captured.lock().unwrap();
+                    let locals_guard = locals.lock().unwrap();
+                    for (key, value) in locals_guard.iter() {
+                        captured_guard.insert(key.clone(), value.clone());
+                    }
+                }
+
+                self.stack.push(Value::Closure { function: func, captured });
+            }
+
             Instruction::CallFunction {
                 name,
                 argument_count,
             } => self.call_function(&name, argument_count)?,
 
-            Instruction::Return { value_count } => self.return_from_function(value_count)?,
+            Instruction::Return { value_count } => {
+                let values = self.pop_many(value_count, "return")?;
+                if self.begin_pending_finally(FinallyAction::Return(values.clone())) {
+                    return Ok(());
+                }
+                self.perform_return(values)?
+            }
 
             Instruction::BuildList(count) => {
                 let values = self.pop_many(count, "build list")?;
@@ -453,9 +702,39 @@ impl Vm {
                 let value = self.pop("set collection index")?;
                 let indices = self.pop_many(index_count, "set collection index")?;
                 let collection = self.load_variable(&name)?;
-                let collection = write_index_path(collection, &indices, value)?;
 
-                self.store_variable(name, collection);
+                match collection {
+                    Value::ModuleReference(key) => {
+                        if indices.len() != 1 {
+                            return Err(VmError::new(
+                                "Module member assignment requires exactly one index.",
+                            ));
+                        }
+                        let Value::String(member) = &indices[0] else {
+                            return Err(VmError::new(
+                                "Module member names must be strings.",
+                            ));
+                        };
+                        let path = PathBuf::from(key.clone());
+                        let mut cache = self
+                            .source_cache
+                            .lock()
+                            .map_err(|_| VmError::new("Module cache is unavailable."))?;
+                        let Some(ModuleState::Ready(source)) = cache.get_mut(&path) else {
+                            return Err(VmError::new(format!(
+                                "Module '{}' is not initialized.",
+                                key
+                            )));
+                        };
+                        source.globals.insert(member.clone(), value.clone());
+                        source.exports.insert(member.clone(), value);
+                    }
+                    collection => {
+                        let collection =
+                            write_index_path(collection, &indices, value)?;
+                        self.store_variable(name, collection);
+                    }
+                }
             }
 
             Instruction::IndexCompoundSet {
@@ -562,7 +841,7 @@ impl Vm {
             Instruction::ImportItems { module, items } => self.import_items(&module, &items)?,
             Instruction::StoreModuleMember { module, member } => {
                 let value = self.pop("assign module member")?;
-                let Some(Value::ModuleReference(key)) = self.lookup_variable(&module).cloned()
+                let Some(Value::ModuleReference(key)) = self.lookup_variable(&module)
                 else {
                     return Err(VmError::new(format!(
                         "'{}' is not a source module namespace.",
@@ -834,6 +1113,40 @@ impl Vm {
     }
 
     fn read_module_index(&self, collection: &Value, index: &Value) -> Result<Value, VmError> {
+        if let (Value::Instance { class_name, attributes }, Value::String(attr)) = (collection, index)
+        {
+            // Instance attributes take precedence over class attributes/methods.
+            if let Some((_, value)) = attributes.lock().unwrap().iter().rev().find(|(key, _)| key == attr)
+            {
+                return Ok(value.clone());
+            }
+
+            let class = self
+                .classes
+                .get(class_name)
+                .ok_or_else(|| VmError::new(format!("Unknown class '{}'.", class_name)))?;
+
+            if let Some(value) = class.attributes.get(attr) {
+                return Ok(value.clone());
+            }
+
+            if let Some(Value::SourceFunction { .. }) = class.methods.get(attr) {
+                return Ok(Value::BoundMethod {
+                    instance: Box::new(Value::Instance {
+                        class_name: class_name.clone(),
+                        attributes: attributes.clone(),
+                    }),
+                    class_name: class_name.clone(),
+                    method_name: attr.clone(),
+                });
+            }
+
+            return Err(VmError::new(format!(
+                "Instance of '{}' has no attribute '{}'.",
+                class_name, attr
+            )));
+        }
+
         if let (Value::ModuleReference(key), Value::String(name)) = (collection, index) {
             let path = PathBuf::from(key);
             if let Some(ModuleState::Ready(module)) = self
@@ -847,6 +1160,7 @@ impl Vm {
                 });
             }
         }
+
         read_index(collection, index)
     }
 
@@ -884,7 +1198,8 @@ impl Vm {
                 name,
                 function.parameters.len(),
                 arguments.len()
-            )));
+            ))
+            .with_category("arity_mismatch"));
         }
         let mut child =
             Vm::with_source_path_optional(module.chunk.clone(), Some(module.path.clone()));
@@ -905,10 +1220,12 @@ impl Vm {
             loop_base: 0,
             end_point: function.end_point,
             ui_callback: false,
+            constructor_instance: None,
+            closure_env: None,
         });
-        child
-            .locals
-            .push(function.parameters.into_iter().zip(arguments).collect());
+        child.locals.push(Arc::new(Mutex::new(
+            function.parameters.into_iter().zip(arguments).collect(),
+        )));
         child.run()?;
         let value = child.stack.pop().unwrap_or(Value::None);
         self.output.extend(child.output);
@@ -932,9 +1249,15 @@ impl Vm {
     fn binary(&mut self, operator: BinaryOperator) -> Result<(), VmError> {
         let right = self.pop("binary operation")?;
         let left = self.pop("binary operation")?;
-
-        let result =
-            apply_binary(operator, left, right).map_err(|error| VmError::new(error.to_string()))?;
+        let right_is_zero = matches!(&right, Value::Int(0) | Value::Float(0.0));
+        let result = apply_binary(operator, left, right).map_err(|error| {
+            let category = match operator {
+                BinaryOperator::Divide if right_is_zero => "division_by_zero",
+                BinaryOperator::Modulo if right_is_zero => "modulo_by_zero",
+                _ => "type_error",
+            };
+            VmError::new(error.to_string()).with_category(category)
+        })?;
 
         self.stack.push(result);
         Ok(())
@@ -951,59 +1274,122 @@ impl Vm {
     }
 
     fn call_function(&mut self, name: &str, argument_count: usize) -> Result<(), VmError> {
-        let Some(function) = self.functions.get(name).cloned() else {
-            // Dotted calls carry the receiver as the first argument. Strip it
-            // when the receiver is a module (builtin module dictionary or a
-            // source module reference) so `Module.func(...)` keeps its existing
-            // argument list; otherwise keep it so `obj.method()` receives the
-            // object as its first argument.
-            let arguments = self.pop_many(argument_count, "function call")?;
+        let arguments = self.pop_many(argument_count, "function call")?;
+
+        // 1. A source function defined in this program (including class methods
+        //    invoked by their mangled name).
+        if let Some(function) = self.functions.get(name).cloned() {
+            return self.enter_function(&function, arguments, None, name);
+        }
+
+            // 2. Dotted call: `obj.method(args)` or `module.func(args)`.
+            //    The receiver was prepended as the first argument by the compiler.
+            if let Some((receiver, method_name)) = name.split_once('.') {
+                let mut receiver_value = self.lookup_variable(receiver);
+                
+                // Check if receiver is an instance
+                if let Some(Value::Instance { class_name, .. }) = &receiver_value {
+                    let class_name = class_name.clone();
+                    let instance_value = receiver_value.take().unwrap();
+                    let method_args = arguments[1..].to_vec();
+                    return self.call_method(&class_name, &method_name, instance_value, method_args);
+                }
+                
+                // Check if receiver is a module dictionary
+                if let Some(Value::Dictionary(exports)) = receiver_value {
+                    if let Some(Value::SourceFunction { module, name }) = dictionary_get_string(&exports, method_name) {
+                        // Module function call: drop the receiver (first argument)
+                        let func_args = arguments[1..].to_vec();
+                        return self.call_source_function(module, name, func_args);
+                    }
+                    if let Some(Value::NativeFunction(function)) = dictionary_get_string(&exports, method_name) {
+                        let call_args = self.prepare_call_args(method_name, &arguments);
+                        let value = crate::stdlib::call(&function, &call_args).map_err(VmError::new)?;
+                        self.stack.push(value);
+                        return Ok(());
+                    }
+                    // If not found in this module dictionary, fall through to other handlers
+                }
+            }
+
+        // 3. Native function (possibly stored in a variable or reached through a
+        //    module namespace).
+        if let Some(native) = self.resolve_native_function(name) {
             let call_args = self.prepare_call_args(name, &arguments);
 
-            if let Some((module_key, function_name)) = self.resolve_source_function(name) {
-                return self.call_source_function(&module_key, &function_name, call_args);
-            }
-            if let Some(native) = self.resolve_native_function(name) {
-                let value = if native.module == "UI" {
-                    let arities: HashMap<_, _> = self
-                        .functions
-                        .iter()
-                        .map(|(name, function)| (name.clone(), function.parameters.len()))
-                        .collect();
+            let value = if native.module == "UI" {
+                let arities: HashMap<_, _> = self
+                    .functions
+                    .iter()
+                    .map(|(name, function)| (name.clone(), function.parameters.len()))
+                    .collect();
 
-                    self.ui
-                        .call(&native, &call_args, |callback| {
-                            arities.get(callback).copied()
-                        })
-                        .map_err(VmError::new)?
-                } else if native.module == "Draw" {
-                    self.ui
-                        .draw_call(&native.name, &call_args)
-                        .map_err(VmError::new)?
-                } else {
-                    crate::stdlib::call(&native, &call_args).map_err(VmError::new)?
-                };
+                self.ui
+                    .call(&native, &call_args, |callback| {
+                        arities.get(callback).copied()
+                    })
+                    .map_err(VmError::new)?
+            } else if native.module == "Draw" {
+                self.ui.draw_call(&native.name, &call_args).map_err(VmError::new)?
+            } else {
+                crate::stdlib::call(&native, &call_args).map_err(VmError::new)?
+            };
 
-                self.stack.push(value);
-                return Ok(());
-            }
+            self.stack.push(value);
+            return Ok(());
+        }
 
-            return self.call_builtin(name, &call_args);
-        };
+        // 4. Imported module source function.
+        if let Some((module_key, function_name)) = self.resolve_source_function(name) {
+            // For module function calls (module.func), the first argument is the module,
+            // which should not be passed to the function. For direct function calls
+            // (imported functions), all arguments are passed as-is.
+            let func_args = if name.contains('.') {
+                arguments[1..].to_vec()
+            } else {
+                arguments
+            };
+            return self.call_source_function(&module_key, &function_name, func_args);
+        }
 
-        if function.parameters.len() != argument_count {
+        // 5. Built-in conversion functions.
+        if matches!(name, "int" | "float" | "str" | "bool" | "len") {
+            return self.call_builtin(name, &arguments);
+        }
+
+        // 6. Fallback: a variable holding a callable value (class, bound method,
+        //    source function, or native function).
+        if let Some(callee) = self.lookup_variable(name) {
+            return self.call_callable_value(callee, arguments);
+        }
+
+        return Err(VmError::new(format!("Undefined function '{}'.", name)).with_category("undefined_function"));
+    }
+
+    /// Enters a source function, pushing a new call frame and jumping to its
+    /// entry point. `constructor_instance` is used for class constructors so
+    /// that `perform_return` yields the new instance instead of the
+    /// constructor's own return value.
+    fn enter_function(
+        &mut self,
+        function: &Function,
+        arguments: Vec<Value>,
+        constructor_instance: Option<Value>,
+        name: &str,
+    ) -> Result<(), VmError> {
+        if function.parameters.len() != arguments.len() {
             return Err(VmError::new(format!(
                 "Function '{}' expects {} arguments but received {}.",
                 name,
                 function.parameters.len(),
-                argument_count
+                arguments.len()
             )));
         }
 
-        let arguments = self.pop_many(argument_count, "function call")?;
         let stack_base = self.stack.len();
-
-        let locals = function.parameters.iter().cloned().zip(arguments).collect();
+        let locals = Arc::new(Mutex::new(
+            function.parameters.iter().cloned().zip(arguments).collect(),
+        ));
 
         self.call_frames.push(CallFrame {
             return_ip: self.ip,
@@ -1011,11 +1397,178 @@ impl Vm {
             loop_base: self.loops.len(),
             end_point: function.end_point,
             ui_callback: false,
+            constructor_instance,
+            closure_env: None,
         });
 
         self.locals.push(locals);
         self.ip = function.entry_point;
 
+        Ok(())
+    }
+
+    /// Enters a closure, sharing its captured environment for lexical variable
+    /// capture and mutation. The previous closure environment is saved on the
+    /// call frame and restored when the closure returns (nested closures).
+    fn enter_closure(
+        &mut self,
+        function: &Function,
+        captured: Arc<Mutex<HashMap<String, Value>>>,
+        arguments: Vec<Value>,
+        name: &str,
+    ) -> Result<(), VmError> {
+        if function.parameters.len() != arguments.len() {
+            return Err(VmError::new(format!(
+                "Function '{}' expects {} arguments but received {}.",
+                name,
+                function.parameters.len(),
+                arguments.len()
+            )));
+        }
+
+        let previous_closure_env = self.closure_env.take();
+        self.closure_env = Some(captured.clone());
+
+        let stack_base = self.stack.len();
+        let captured = captured.lock().unwrap().clone();
+        let mut locals = captured;
+        for (param, arg) in function.parameters.iter().zip(arguments) {
+            locals.insert(param.clone(), arg);
+        }
+        let locals = Arc::new(Mutex::new(locals));
+
+        self.call_frames.push(CallFrame {
+            return_ip: self.ip,
+            stack_base,
+            loop_base: self.loops.len(),
+            end_point: function.end_point,
+            ui_callback: false,
+            constructor_instance: None,
+            closure_env: previous_closure_env,
+        });
+
+        self.locals.push(locals);
+        self.ip = function.entry_point;
+
+        Ok(())
+    }
+
+    /// Calls a callable value held on the stack (e.g. a class, bound method, or
+    /// function stored in a variable).
+    fn call_callable_value(&mut self, callee: Value, arguments: Vec<Value>) -> Result<(), VmError> {
+        match callee {
+            Value::NativeFunction(native) => {
+                let value = crate::stdlib::call(&native, &arguments).map_err(VmError::new)?;
+                self.stack.push(value);
+                Ok(())
+            }
+            Value::SourceFunction { name, .. } => {
+                let function = self
+                    .functions
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| VmError::new(format!("Undefined function '{}'.", name)))?;
+                self.enter_function(&function, arguments, None, &name)
+            }
+            Value::BoundMethod {
+                instance,
+                class_name,
+                method_name,
+            } => {
+                let instance = *instance;
+                let mut all_args = vec![instance.clone()];
+                all_args.extend(arguments);
+                self.call_method(&class_name, &method_name, instance, all_args[1..].to_vec())
+            }
+            Value::ClassReference(class_name) => self.instantiate_class(&class_name, arguments),
+            Value::Closure { function, captured } => {
+                self.enter_closure(&function, captured, arguments, "<closure>")
+            }
+            other => Err(
+                VmError::new(format!(
+                    "Value of type '{}' is not callable.",
+                    other.type_name()
+                ))
+                .with_category("undefined_function"),
+            ),
+        }
+    }
+
+    /// Invokes a method on an instance, automatically passing the instance as
+    /// `self`.
+    fn call_method(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        instance: Value,
+        method_args: Vec<Value>,
+    ) -> Result<(), VmError> {
+        let class = self
+            .classes
+            .get(class_name)
+            .ok_or_else(|| VmError::new(format!("Unknown class '{}'.", class_name)))?;
+        let method = class
+            .methods
+            .get(method_name)
+            .ok_or_else(|| {
+                VmError::new(format!(
+                    "Class '{}' has no method '{}'.",
+                    class_name, method_name
+                ))
+            })?;
+        let Value::SourceFunction { name: mangled, .. } = method else {
+            return Err(VmError::new(format!("'{}' is not a method.", method_name)));
+        };
+        let function = self
+            .functions
+            .get(mangled)
+            .cloned()
+            .ok_or_else(|| VmError::new(format!("Method '{}' is not defined.", method_name)))?;
+
+        let mut all_args = vec![instance];
+        all_args.extend(method_args);
+        self.enter_function(&function, all_args, None, method_name)
+    }
+
+    /// Instantiates a class, running its `init` constructor if one exists.
+    fn instantiate_class(
+        &mut self,
+        class_name: &str,
+        arguments: Vec<Value>,
+    ) -> Result<(), VmError> {
+        let class = self
+            .classes
+            .get(class_name)
+            .cloned()
+            .ok_or_else(|| VmError::new(format!("Unknown class '{}'.", class_name)))?;
+
+        let attributes = Arc::new(Mutex::new(Vec::new()));
+        for (key, value) in &class.attributes {
+            attributes.lock().unwrap().push((key.clone(), value.clone()));
+        }
+        let instance = Value::Instance {
+            class_name: class_name.to_string(),
+            attributes,
+        };
+
+        // Run the `init` constructor, if defined, passing the new instance as
+        // `self`. The constructed instance (not the constructor's return value)
+        // is the result of the instantiation expression.
+        if let Some(init_mangled) = class
+            .methods
+            .get("init")
+            .and_then(|value| match value {
+                Value::SourceFunction { name, .. } => Some(name.clone()),
+                _ => None,
+            }) {
+            if let Some(function) = self.functions.get(&init_mangled).cloned() {
+                let mut all_args = vec![instance.clone()];
+                all_args.extend(arguments);
+                return self.enter_function(&function, all_args, Some(instance.clone()), "init");
+            }
+        }
+
+        self.stack.push(instance);
         Ok(())
     }
 
@@ -1030,11 +1583,11 @@ impl Vm {
             let Value::Dictionary(exports) = current else {
                 return None;
             };
-            if let Some(Value::NativeFunction(function)) = dictionary_get_string(exports, path) {
+            if let Some(Value::NativeFunction(function)) = dictionary_get_string(&exports, path) {
                 return Some(function.clone());
             }
             let (segment, rest) = path.split_once('.')?;
-            current = dictionary_get_string(exports, segment)?;
+            current = dictionary_get_string(&exports, segment)?.clone();
             path = rest;
         }
     }
@@ -1047,6 +1600,7 @@ impl Vm {
         let Value::ModuleReference(module_key) = self.lookup_variable(module_name)? else {
             return None;
         };
+        let module_key_clone = module_key.clone();
         let path = PathBuf::from(module_key);
         let cache = self.source_cache.lock().ok()?;
         let Some(ModuleState::Ready(module)) = cache.get(&path) else {
@@ -1056,12 +1610,12 @@ impl Vm {
             module.exports.get(item_name),
             Some(Value::SourceFunction { .. })
         )
-        .then(|| (module_key.clone(), item_name.to_string()))
+        .then(|| (module_key_clone, item_name.to_string()))
     }
 
     fn call_builtin(&mut self, name: &str, arguments: &[Value]) -> Result<(), VmError> {
         if !matches!(name, "int" | "float" | "str" | "bool" | "len") {
-            return Err(VmError::new(format!("Undefined function '{}'.", name)));
+            return Err(VmError::new(format!("Undefined function '{}'.", name)).with_category("undefined_function"));
         }
 
         if arguments.len() != 1 {
@@ -1263,6 +1817,402 @@ impl Vm {
         Ok(())
     }
 
+    fn current_frame_id(&self) -> Option<usize> {
+        if self.call_frames.is_empty() {
+            None
+        } else {
+            Some(self.call_frames.len() - 1)
+        }
+    }
+
+    fn frame_get(&self, call_frame: Option<usize>, name: &str) -> Option<Value> {
+        match call_frame {
+            Some(index) => {
+                self.locals.get(index).and_then(|l| l.lock().unwrap().get(name).cloned())
+            }
+            None => self.globals.get(name).cloned(),
+        }
+    }
+
+    fn frame_set(&mut self, call_frame: Option<usize>, name: &str, value: Value) {
+        match call_frame {
+            Some(index) => {
+                if let Some(locals) = self.locals.get_mut(index) {
+                    locals.lock().unwrap().insert(name.to_string(), value);
+                } else {
+                    self.globals.insert(name.to_string(), value);
+                }
+            }
+            None => {
+                self.globals.insert(name.to_string(), value);
+            }
+        }
+    }
+
+    fn frame_delete(&mut self, call_frame: Option<usize>, name: &str) {
+        match call_frame {
+            Some(index) => {
+                if let Some(locals) = self.locals.get_mut(index) {
+                    locals.lock().unwrap().remove(name);
+                }
+            }
+            None => {
+                self.globals.remove(name);
+            }
+        }
+    }
+
+/// Finds the innermost active exception handler covering `ip` in `frame`.
+///
+/// A handler is a candidate when it belongs to the current call frame and its
+/// phase is `Normal` (we are inside its try body) or `Catch` (we are inside
+/// one of its catch bodies). Handlers whose `phase` is `Finally` are skipped:
+/// their finally block is already running and must not be re-entered.
+///
+/// The convergence point (start of the finally block, or the `TryEnd` when
+/// there is no finally) separates catch bodies from the finally block, so a
+/// handler in `Catch` phase only matches while the failing instruction is
+/// still inside a catch body.
+fn find_handler(&self, frame: Option<usize>, ip: usize) -> Option<usize> {
+    self.handlers
+        .iter()
+        .enumerate()
+        .rev() // innermost handler first
+        .find_map(|(index, handler)| {
+            if handler.call_frame != frame {
+                return None;
+            }
+            let meta = &self.chunk.handlers[handler.index];
+            let convergence = meta
+                .finally
+                .unwrap_or_else(|| meta.after.saturating_sub(1));
+            match handler.phase {
+                HandlerPhase::Normal => {
+                    if handler.try_start <= ip && ip <= handler.try_end {
+                        Some(index)
+                    } else {
+                        None
+                    }
+                }
+                HandlerPhase::Catch => {
+                    if ip < convergence {
+                        Some(index)
+                    } else {
+                        None
+                    }
+                }
+                HandlerPhase::Finally => Some(index),
+            }
+        })
+}
+
+/// Removes the handler frame with the given handler index (used by `TryEnd`
+/// and when abandoning a construct whose `TryEnd` will never execute).
+fn remove_handler(&mut self, index: usize) {
+    if let Some(position) = self.handlers.iter().position(|handler| handler.index == index) {
+        self.handlers.remove(position);
+    }
+}
+
+fn handle_error(&mut self, error: VmError, error_ip: usize) -> Result<(), VmError> {
+    let mut error_ip = error_ip;
+
+    loop {
+        let frame = self.current_frame_id();
+
+        let handler_index = match self.find_handler(frame, error_ip) {
+            Some(index) => index,
+            None => {
+                if self.unwind_one_caller() {
+                    // The error crossed a function boundary: the ip relevant to
+                    // the caller is the call-site instruction that invoked the
+                    // callee, which `unwind_one_caller` already restored.
+                    error_ip = self.ip;
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+
+        let meta = &self.chunk.handlers[handler_index];
+        let error_category = error.category();
+
+        match self.handlers[handler_index].phase {
+            HandlerPhase::Normal => {
+                // The error was raised inside the try body. Look for the first
+                // catch clause that matches the error category, then fall back
+                // to running the finally block (if any), then propagate.
+                if let Some(catch_pos) = meta
+                    .catches
+                    .iter()
+                    .position(|catch| catch.category.is_none() || catch.category.as_deref() == Some(error_category))
+                {
+                    let catch_clause = meta.catches[catch_pos].clone();
+                    self.enter_catch(handler_index, &catch_clause, error);
+                    return Ok(());
+                }
+
+                if meta.finally.is_some() {
+                    self.begin_finally_redispatch(handler_index, error, error_ip);
+                    return Ok(());
+                }
+
+                // No matching catch and no finally: this construct cannot
+                // handle the error. Drop it and keep searching outward.
+                self.remove_handler(handler_index);
+                continue;
+            }
+
+            HandlerPhase::Catch => {
+                // The error was raised inside a catch body. The construct's
+                // finally (if any) must run before the error propagates outward.
+                if meta.finally.is_some() {
+                    self.begin_finally_redispatch(handler_index, error, error_ip);
+                    return Ok(());
+                }
+
+                self.remove_handler(handler_index);
+                continue;
+            }
+
+            HandlerPhase::Finally => {
+                // The error was raised inside a finally block. Abandon the rest
+                // of this finally and propagate outward.
+                self.remove_handler(handler_index);
+                continue;
+            }
+        }
+    }
+}
+
+/// Enters the matching catch clause for `handler_index`. The catch variable
+/// (if any) is bound to a useful representation of the error, scoped to the
+/// catch block, and control jumps to the catch body.
+fn enter_catch(
+    &mut self,
+    handler_index: usize,
+    catch_clause: &crate::bytecode::CatchCompiled,
+    error: VmError,
+) {
+    let call_frame = self.handlers[handler_index].call_frame;
+
+    if let Some(variable) = &catch_clause.variable {
+        let previous = self.frame_get(call_frame, variable);
+        self.frame_set(call_frame, variable, Value::String(error.message.clone()));
+        self.handlers[handler_index].bound_variable = Some((variable.clone(), previous));
+    }
+
+    let stack_base = self.handlers[handler_index].stack_base;
+    let locals_len = self.handlers[handler_index].locals_len;
+    let loops_len = self.handlers[handler_index].loops_len;
+    self.stack.truncate(stack_base);
+    if self.locals.len() > locals_len {
+        self.locals.truncate(locals_len);
+    }
+    if self.loops.len() > loops_len {
+        self.loops.truncate(loops_len);
+    }
+
+    self.handlers[handler_index].phase = HandlerPhase::Catch;
+    self.current_error = Some(error.clone());
+    self.caught = true;
+    self.ip = catch_clause.body;
+}
+
+/// Starts running the finally block of `handler_index` while an error is
+/// already propagating. Once the finally block finishes (`finish_finally`),
+/// the stored error is redispatched to an enclosing handler.
+fn begin_finally_redispatch(
+    &mut self,
+    handler_index: usize,
+    error: VmError,
+    error_ip: usize,
+) {
+    let finally_ip = self.chunk.handlers[handler_index]
+        .finally
+        .expect("finally required");
+
+    self.handlers[handler_index].phase = HandlerPhase::Finally;
+    self.current_error = Some(error.clone());
+    self.caught = false;
+    self.current_finally_handler = Some(handler_index);
+    self.pending_redispatch = Some((error, error_ip));
+
+    // Reset the stack/locals/loops to the state captured at TryBegin, since
+    // control is leaving the protected region.
+    let handler = &self.handlers[handler_index];
+    self.stack.truncate(handler.stack_base);
+    if self.locals.len() > handler.locals_len {
+        self.locals.truncate(handler.locals_len);
+    }
+    if self.loops.len() > handler.loops_len {
+        self.loops.truncate(handler.loops_len);
+    }
+
+    self.ip = finally_ip;
+}
+
+fn begin_pending_finally(&mut self, action: FinallyAction) -> bool {
+    let frame = self.current_frame_id();
+    let mut indices: Vec<usize> = self
+        .handlers
+        .iter()
+        .enumerate()
+        .filter(|(_, handler)| {
+            handler.call_frame == frame && self.chunk.handlers[handler.index].finally.is_some()
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return false;
+    }
+    indices.reverse(); // innermost first
+    self.pending_finally = Some(PendingFinally {
+        action,
+        handlers: indices.clone(),
+        next: 0,
+        current: indices[0],
+    });
+    self.current_finally_handler = Some(indices[0]);
+    self.ip = self.chunk.handlers[indices[0]].finally.expect("finally required");
+    true
+}
+
+fn finish_finally(&mut self) -> Result<(), VmError> {
+    // An error was propagating through this finally block: once it finishes,
+    // redispatch that error to an enclosing handler.
+    if let Some((error, error_ip)) = self.pending_redispatch.take() {
+        if let Some(index) = self.current_finally_handler.take() {
+            // The construct's `TryEnd` will never execute, so drop the
+            // handler frame here to avoid leaking handler state.
+            self.remove_handler(index);
+        }
+        self.caught = false;
+        self.current_error = None;
+        return self.handle_error(error, error_ip);
+    }
+
+    // A return or break was deferred into this finally block: advance through
+    // the active finally handlers in order, then perform the pending action.
+    if let Some(pending) = self.pending_finally.as_mut() {
+        if self.current_finally_handler == Some(pending.current) {
+            pending.next += 1;
+            if pending.next < pending.handlers.len() {
+                let next = pending.handlers[pending.next];
+                pending.current = next;
+                self.current_finally_handler = Some(next);
+                self.ip = self.chunk.handlers[next].finally.expect("finally required");
+                return Ok(());
+            }
+            let action = pending.action.clone();
+            self.pending_finally = None;
+            self.current_finally_handler = None;
+            return match action {
+                FinallyAction::Return(values) => self.perform_return(values),
+                FinallyAction::Break(target) => self.perform_break(target),
+            };
+        }
+    }
+
+    // Normal completion of a finally block (try body or catch body completed
+    // normally and jumped here). The error, if any, has been handled.
+    if self.caught {
+        self.current_error = None;
+        self.caught = false;
+    }
+    Ok(())
+}
+
+    fn unwind_one_caller(&mut self) -> bool {
+        if self.call_frames.is_empty() {
+            return false;
+        }
+        let callee = self.call_frames.len() - 1;
+        let caller = if callee == 0 {
+            None
+        } else {
+            Some(callee - 1)
+        };
+        let call_site = self.call_frames[callee].return_ip.saturating_sub(1);
+        let caller_stack_base = match caller {
+            Some(index) => self.call_frames[index].stack_base,
+            None => 0,
+        };
+
+        self.call_frames.pop();
+        let locals_len = caller.map(|index| index + 1).unwrap_or(0);
+        if self.locals.len() > locals_len {
+            self.locals.truncate(locals_len);
+        }
+        self.handlers
+            .retain(|handler| handler.call_frame != Some(callee));
+        self.stack.truncate(caller_stack_base);
+        self.ip = call_site;
+        true
+    }
+
+    fn perform_return(&mut self, values: Vec<Value>) -> Result<(), VmError> {
+        let frame_index = self.call_frames.len().saturating_sub(1);
+        let mut frame = self
+            .call_frames
+            .pop()
+            .ok_or_else(|| VmError::new("'return' executed outside a function."))?;
+
+        // Restore the closure environment that was active before this frame.
+        let previous_closure_env = frame.closure_env.take();
+
+        // For constructors, return the mutated `self` local rather than the
+        // original `constructor_instance` snapshot, so attribute mutations
+        // performed by `init` are reflected in the returned instance.
+        let constructor_instance = if frame.constructor_instance.is_some() {
+            self.locals
+                .last()
+                .and_then(|locals| locals.lock().unwrap().get("self").cloned())
+        } else {
+            None
+        };
+
+        self.locals
+            .pop()
+            .ok_or_else(|| VmError::new("Function local scope is missing."))?;
+        self.closure_env = previous_closure_env;
+        self.stack.truncate(frame.stack_base);
+        let value = match constructor_instance {
+            Some(instance) => instance,
+            None => match frame.constructor_instance {
+                Some(instance) => instance,
+                None => match values.len() {
+                    0 => Value::None,
+                    1 => values.into_iter().next().unwrap(),
+                    _ => Value::List(values),
+                },
+            },
+        };
+        if !frame.ui_callback {
+            self.stack.push(value);
+        }
+        self.loops.truncate(frame.loop_base);
+        self.ip = frame.return_ip;
+        self.handlers
+            .retain(|handler| handler.call_frame != Some(frame_index));
+        if frame.ui_callback {
+            self.halted = true;
+        }
+        if self.single_call && self.call_frames.is_empty() {
+            self.halted = true;
+        }
+        Ok(())
+    }
+
+    fn perform_break(&mut self, target: usize) -> Result<(), VmError> {
+        let loop_base = self.call_frames.last().map_or(0, |frame| frame.loop_base);
+        if self.loops.len() <= loop_base {
+            return Err(VmError::new("'break' has no active loop in this function."));
+        }
+        self.loops.pop();
+        self.jump(target)
+    }
+
     fn pop(&mut self, operation: &str) -> Result<Value, VmError> {
         self.stack
             .pop()
@@ -1298,8 +2248,17 @@ impl Vm {
     }
 
     fn store_variable(&mut self, name: String, value: Value) {
+        // If this is a captured closure variable, mutate the shared
+        // environment so all closures sharing it see the change.
+        if let Some(env) = &self.closure_env {
+            let mut env = env.lock().unwrap();
+            if env.contains_key(&name) {
+                env.insert(name, value);
+                return;
+            }
+        }
         if let Some(locals) = self.locals.last_mut() {
-            locals.insert(name, value);
+            locals.lock().unwrap().insert(name, value);
         } else {
             // A normal top-level assignment shadows an imported binding,
             // matching the old single-namespace behavior.
@@ -1316,31 +2275,39 @@ impl Vm {
         self.globals.insert(name, value);
     }
 
-    fn lookup_variable(&self, name: &str) -> Option<&Value> {
+    fn lookup_variable(&self, name: &str) -> Option<Value> {
         if let Some(locals) = self.locals.last() {
+            let locals = locals.lock().unwrap();
             if let Some(value) = locals.get(name) {
-                return Some(value);
+                return Some(value.clone());
             }
-
-            if self.imported_names.contains(name) {
-                return self.globals.get(name);
-            }
-
-            None
-        } else {
-            self.globals.get(name)
         }
+        if let Some(env) = &self.closure_env {
+            let env = env.lock().unwrap();
+            if let Some(value) = env.get(name) {
+                return Some(value.clone());
+            }
+        }
+        // Only check globals if at top level (no locals) or if name is imported
+        if self.locals.is_empty() || self.imported_names.contains(name) {
+            if let Some(value) = self.globals.get(name) {
+                return Some(value.clone());
+            }
+        }
+        None
     }
 
     fn load_variable(&self, name: &str) -> Result<Value, VmError> {
-        self.lookup_variable(name)
-            .cloned()
-            .ok_or_else(|| VmError::new(format!("Undefined variable '{}'.", name)))
+        self.lookup_variable(name).ok_or_else(|| {
+            VmError::new(format!("Undefined variable '{}'.", name)).with_category("undefined_variable")
+        })
     }
 
     fn delete_variable(&mut self, name: &str) -> Result<(), VmError> {
         let removed = if let Some(locals) = self.locals.last_mut() {
-            locals.remove(name).is_some()
+            locals.lock().unwrap().remove(name).is_some()
+        } else if let Some(env) = &self.closure_env {
+            env.lock().unwrap().remove(name).is_some()
         } else {
             self.imported_names.remove(name);
             self.globals.remove(name).is_some()
@@ -1454,6 +2421,23 @@ fn write_index(collection: Value, index: &Value, replacement: Value) -> Result<V
             }
 
             Ok(Value::Dictionary(entries))
+        }
+
+        Value::Instance {
+            class_name,
+            attributes,
+        } => {
+            let Value::String(attribute) = index else {
+                return Err(VmError::new(
+                    "Instance attributes must be set by name.",
+                ));
+            };
+            attributes.lock().unwrap().retain(|(key, _)| key != attribute);
+            attributes.lock().unwrap().push((attribute.clone(), replacement));
+            Ok(Value::Instance {
+                class_name,
+                attributes,
+            })
         }
 
         value => Err(VmError::new(format!(
@@ -1686,5 +2670,212 @@ mod runtime_tests {
             vm.stack.is_empty(),
             "callback return value must be discarded"
         );
+    }
+
+    // ---------------------------------------------------------
+    // Exception handling tests
+    // ---------------------------------------------------------
+
+    #[test]
+    fn try_block_without_error_runs_normally() {
+        let vm = execute_source(
+            "x = 1\ntry:\n    x = 2\ncatch error:\n    x = 3\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("x"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn caught_division_by_zero_executes_catch() {
+        let vm = execute_source(
+            "try:\n    result = 10 / 0\ncatch error:\n    result = -1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("result"), Some(&Value::Int(-1)));
+    }
+
+    #[test]
+    fn catch_without_variable_works() {
+        let vm = execute_source(
+            "flag = 0\ntry:\n    raise \"boom\"\ncatch:\n    flag = 1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("flag"), Some(&Value::Int(1)));
+    }
+
+    #[test]
+    fn explicit_raise_is_caught_and_printed() {
+        let vm = execute_source(
+            "try:\n    raise \"Something went wrong\"\ncatch error:\n    print(error)\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.output(), &["Something went wrong".to_string()]);
+    }
+
+    #[test]
+    fn catch_variable_contains_error_message() {
+        let vm = execute_source(
+            "try:\n    result = 1 / 0\ncatch error:\n    saved = error\nstop",
+        )
+        .unwrap();
+        assert!(vm
+            .globals()
+            .get("saved")
+            .map(|value| value.to_string_value().contains("Division by zero"))
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn exception_inside_function_is_caught_outside() {
+        let vm = execute_source(
+            "function inner():\n    raise \"Failure inside inner\"\nfunction outer():\n    inner()\ntry:\n    outer()\ncatch error:\n    saved = error\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("saved"),
+            Some(&Value::String("Failure inside inner".to_string()))
+        );
+    }
+
+    #[test]
+    fn exception_propagates_through_multiple_calls() {
+        let vm = execute_source(
+            "function a():\n    b()\nfunction b():\n    c()\nfunction c():\n    raise \"deep\"\ntry:\n    a()\ncatch error:\n    saved = error\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("saved"),
+            Some(&Value::String("deep".to_string()))
+        );
+    }
+
+    #[test]
+    fn inner_catch_handles_without_propagating_to_outer() {
+        let vm = execute_source(
+            "flag = 0\ntry:\n    try:\n        raise \"inner\"\n    catch error:\n        flag = 1\ncatch error:\n    flag = 2\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("flag"), Some(&Value::Int(1)));
+    }
+
+    #[test]
+    fn unhandled_exception_returns_error() {
+        let error = match execute_source("raise \"no handler\"\nstop") {
+            Ok(_) => panic!("Expected an unhandled exception error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("no handler"));
+    }
+
+    #[test]
+    fn finally_runs_after_successful_try() {
+        let vm = execute_source(
+            "flag = \"\"\ntry:\n    flag = \"try\"\ncatch error:\n    flag = \"catch\"\nfinally:\n    flag = flag + \":finally\"\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("flag"),
+            Some(&Value::String("try:finally".to_string()))
+        );
+    }
+
+    #[test]
+    fn finally_runs_after_caught_exception() {
+        let vm = execute_source(
+            "flag = \"\"\ntry:\n    raise \"boom\"\ncatch error:\n    flag = \"catch\"\nfinally:\n    flag = flag + \":finally\"\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("flag"),
+            Some(&Value::String("catch:finally".to_string()))
+        );
+    }
+
+    #[test]
+    fn finally_runs_before_uncaught_exception_propagates() {
+        let vm = execute_source(
+            "outer_flag = \"\"\ntry:\n    try:\n        raise \"boom\"\n    finally:\n        outer_flag = \"finally ran\"\ncatch error:\n    inner_flag = error\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("outer_flag"),
+            Some(&Value::String("finally ran".to_string()))
+        );
+        assert_eq!(
+            vm.globals().get("inner_flag"),
+            Some(&Value::String("boom".to_string()))
+        );
+    }
+
+    #[test]
+    fn finally_runs_after_return_in_try() {
+        let vm = execute_source(
+            "function f():\n    try:\n        return(42)\n    finally:\n        print(\"ran\")\nx = f()\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("x"), Some(&Value::Int(42)));
+        assert_eq!(vm.output(), &["ran".to_string()]);
+    }
+
+    #[test]
+    fn finally_runs_after_return_in_catch() {
+        let vm = execute_source(
+            "function f():\n    try:\n        raise \"boom\"\n    catch error:\n        return(7)\n    finally:\n        print(\"ran\")\nx = f()\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("x"), Some(&Value::Int(7)));
+        assert_eq!(vm.output(), &["ran".to_string()]);
+    }
+
+    #[test]
+    fn finally_runs_after_exception_inside_catch() {
+        let vm = execute_source(
+            "outer_flag = \"\"\ntry:\n    try:\n        raise \"first\"\n    catch error:\n        raise \"second\"\n    finally:\n        outer_flag = \"finally ran\"\ncatch error:\n    inner_flag = error\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("outer_flag"),
+            Some(&Value::String("finally ran".to_string()))
+        );
+        assert_eq!(
+            vm.globals().get("inner_flag"),
+            Some(&Value::String("second".to_string()))
+        );
+    }
+
+    #[test]
+    fn nested_finally_blocks_run_in_order() {
+        let vm = execute_source(
+            "order = \"\"\ntry:\n    try:\n        raise \"err\"\n    finally:\n        order = order + \"inner\"\ncatch error:\n    order = order + \" caught\"\nfinally:\n    order = order + \" outer\"\nstop",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.globals().get("order"),
+            Some(&Value::String("inner caught outer".to_string()))
+        );
+    }
+
+    #[test]
+    fn finally_that_raises_takes_precedence() {
+        let error = match execute_source(
+            "try:\n    raise \"original\"\nfinally:\n    raise \"finally error\"\nstop",
+        ) {
+            Ok(_) => panic!("Expected an error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("finally error"));
+        assert!(!error.to_string().contains("original"));
+    }
+
+    #[test]
+    fn error_in_finally_after_catch_propagates_without_looping() {
+        let error = match execute_source(
+            "try:\n    raise \"first\"\ncatch error:\n    x = 0\nfinally:\n    raise \"in finally\"\nstop",
+        ) {
+            Ok(_) => panic!("Expected an error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("in finally"));
+        assert!(!error.to_string().contains("first"));
     }
 }

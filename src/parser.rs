@@ -1,5 +1,6 @@
 use crate::ast::{
-    AssignmentOperator, BinaryOperator, Expression, LoopSettings, Program, Statement, UnaryOperator,
+    AssignmentOperator, BinaryOperator, CatchClause, Expression, LoopSettings, Program, Statement,
+    UnaryOperator, ClassMethod, ClassAttribute,
 };
 use crate::lexer::Lexer;
 use crate::tokens::{Token, TokenKind};
@@ -65,7 +66,10 @@ impl Parser {
         let statement = match self.peek_kind() {
             Some(TokenKind::If) => self.parse_if(),
             Some(TokenKind::Loop) => self.parse_loop(),
+            Some(TokenKind::Try) => self.parse_try(),
+            Some(TokenKind::Raise) => self.parse_raise(),
             Some(TokenKind::Function) => self.parse_function(),
+            Some(TokenKind::Class) => self.parse_class(),
             Some(TokenKind::Return) => self.parse_return(),
 
             Some(TokenKind::Break) => {
@@ -341,6 +345,58 @@ impl Parser {
         })
     }
 
+    fn parse_class(&mut self) -> Result<Statement, String> {
+        self.consume(TokenKind::Class, "Expected 'class'.")?;
+        let name = self.consume_identifier("Expected class name.")?;
+        self.consume(TokenKind::Colon, "Expected ':' after class name.")?;
+        let body = self.parse_block()?;
+
+        let mut methods = Vec::new();
+        let mut attributes = Vec::new();
+
+        for statement in body {
+            match statement.unlocated() {
+                Statement::Function {
+                    name,
+                    parameters,
+                    body,
+                } => methods.push(ClassMethod {
+                    name: name.clone(),
+                    parameters: parameters.clone(),
+                    body: body.clone(),
+                }),
+                Statement::Variable { name, value } => {
+                    attributes.push(ClassAttribute {
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
+                }
+                Statement::Assignment {
+                    name,
+                    operator,
+                    value,
+                } if *operator == AssignmentOperator::Assign => {
+                    attributes.push(ClassAttribute {
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "Invalid class body member: {:?}",
+                        other
+                    ))
+                }
+            }
+        }
+
+        Ok(Statement::Class {
+            name,
+            methods,
+            attributes,
+        })
+    }
+
     fn parse_return(&mut self) -> Result<Statement, String> {
         self.consume(TokenKind::Return, "Expected 'return'.")?;
 
@@ -368,6 +424,107 @@ impl Parser {
         }
 
         Ok(Statement::Return(Some(values)))
+    }
+
+    // ---------------------------------------------------------
+    // Exception handling
+    // ---------------------------------------------------------
+
+    fn parse_try(&mut self) -> Result<Statement, String> {
+        self.consume(TokenKind::Try, "Expected 'try'.")?;
+        self.consume(TokenKind::Colon, "Expected ':' after 'try'.")?;
+        let body = self.parse_block()?;
+
+        let mut catches = Vec::new();
+        let mut finally_body = None;
+
+        loop {
+            self.skip_newlines();
+
+            if self.match_token(TokenKind::Catch) {
+                catches.push(self.parse_catch_clause()?);
+            } else if self.match_token(TokenKind::Finally) {
+                self.consume(TokenKind::Colon, "Expected ':' after 'finally'.")?;
+                finally_body = Some(self.parse_block()?);
+                break;
+            } else {
+                // The try block ended (a new statement or 'stop' follows).
+                break;
+            }
+        }
+
+        if catches.is_empty() && finally_body.is_none() {
+            return Err("'try' must have at least one 'catch' or 'finally' block.".into());
+        }
+
+        Ok(Statement::Try {
+            body,
+            catches,
+            finally_body,
+        })
+    }
+
+    fn parse_catch_clause(&mut self) -> Result<CatchClause, String> {
+        let mut category = None;
+        let mut variable = None;
+
+        if self.check(TokenKind::String) {
+            let token = self.advance();
+            category = Some(token.lexeme[1..token.lexeme.len() - 1].to_string());
+
+            if self.check_keyword("as") {
+                self.advance();
+                variable = Some(self.consume_identifier(
+                    "Expected catch variable name after 'as'.",
+                )?);
+            }
+        } else if self.check(TokenKind::Identifier) {
+            variable = Some(self.consume_identifier("Expected catch variable name.")?);
+        }
+
+        self.consume(TokenKind::Colon, "Expected ':' after catch clause.")?;
+        let body = self.parse_block()?;
+
+        Ok(CatchClause {
+            category,
+            variable,
+            body,
+        })
+    }
+
+    fn check_keyword(&self, word: &str) -> bool {
+        self.check(TokenKind::Identifier)
+            && self
+                .tokens
+                .get(self.current)
+                .is_some_and(|token| token.lexeme == word)
+    }
+
+    fn parse_raise(&mut self) -> Result<Statement, String> {
+        self.consume(TokenKind::Raise, "Expected 'raise'.")?;
+
+        if self.check(TokenKind::Newline)
+            || self.check(TokenKind::Dedent)
+            || self.check(TokenKind::Eof)
+        {
+            return Err("'raise' requires an error value or message.".into());
+        }
+
+        let value = self.parse_expression(0)?;
+        let mut category = None;
+
+        if self.check(TokenKind::Identifier)
+            && self.tokens.get(self.current).is_some_and(|token| token.lexeme == "as")
+        {
+            self.advance();
+            let token = self.consume(
+                TokenKind::String,
+                "Expected a string category after 'as' in 'raise'.",
+            )?;
+            category = Some(token.lexeme[1..token.lexeme.len() - 1].to_string());
+        }
+
+        Ok(Statement::Raise { value, category })
     }
 
     // ---------------------------------------------------------
@@ -683,6 +840,25 @@ impl Parser {
                 Ok(Expression::Call {
                     name: "delay".to_string(),
                     arguments: vec![argument],
+                })
+            }
+
+            TokenKind::Lambda => {
+                let mut parameters = Vec::new();
+                loop {
+                    let param = self
+                        .consume_identifier("Expected lambda parameter.")?;
+                    parameters.push(param);
+                    if self.match_token(TokenKind::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+                self.consume(TokenKind::Colon, "Expected ':' after lambda parameters.")?;
+                let body = self.parse_expression(0)?;
+                Ok(Expression::Lambda {
+                    parameters,
+                    body: Box::new(body),
                 })
             }
 
@@ -1409,13 +1585,16 @@ stop"#,
     #[test]
     fn f_string_without_interpolation_is_a_normal_string() {
         let vm = run_source(
-            r#"message = f"hello world"
+            r#"message = f"Hello world!"
 print(message)
 stop"#,
         )
         .unwrap();
 
-        assert_eq!(vm.output(), &["hello world".to_string()]);
+        assert_eq!(
+            vm.output(),
+            &["Hello world!".to_string()]
+        );
     }
 
     #[test]
@@ -1448,9 +1627,8 @@ stop"#,
         ] {
             let tokens = Lexer::new(source).tokenize();
 
-            match tokens {
-                Ok(tokens) => assert!(Parser::new(tokens).parse().is_err()),
-                Err(_) => {}
+            if let Ok(tokens) = tokens {
+                assert!(Parser::new(tokens).parse().is_err())
             }
         }
     }

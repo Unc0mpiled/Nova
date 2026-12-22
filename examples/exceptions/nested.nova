@@ -1,0 +1,11 @@
+try:
+    try:
+        x = 1 / 0
+    catch "division_by_zero" as e:
+        print("inner caught:", e)
+        raise "re-raised" as "custom"
+catch "custom" as e:
+    print("outer caught:", e)
+catch error:
+    print("unexpected:", error)
+stop

@@ -213,6 +213,9 @@ impl Runtime {
             Expression::String(value) => Ok(Value::String(value.clone())),
             Expression::Boolean(value) => Ok(Value::Bool(*value)),
             Expression::None => Ok(Value::None),
+            Expression::Lambda { .. } => Err(RuntimeError::new(
+                "lambda expressions require the bytecode VM runtime",
+            )),
             Expression::Identifier(name) => {
                 let value = self.get(name)?.clone();
                 value.validate_finite().map_err(RuntimeError::new)?;
@@ -559,7 +562,7 @@ fn divide(left: Value, right: Value) -> Result<Value, RuntimeError> {
 fn modulo(left: Value, right: Value) -> Result<Value, RuntimeError> {
     match (number(&left), number(&right)) {
         (Some(_), Some(Number::Int(0))) => Err(RuntimeError::new("Modulo by zero.")),
-        (Some(_), Some(Number::Float(b))) if b == 0.0 => Err(RuntimeError::new("Modulo by zero.")),
+        (Some(_), Some(Number::Float(0.0))) => Err(RuntimeError::new("Modulo by zero.")),
         (Some(Number::Int(a)), Some(Number::Int(b))) => a
             .checked_rem(b)
             .map(Value::Int)

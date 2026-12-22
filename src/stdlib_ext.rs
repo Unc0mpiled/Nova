@@ -426,9 +426,14 @@ fn system(name: &str, a: &[Value]) -> Result<Value, String> {
             arity(&label, a, 0)?;
             Ok(Value::Int(
                 std::thread::available_parallelism()
-                    .map(|x| x.get() as i64)
+                    .map(|n| n.get() as i64)
                     .unwrap_or(1),
             ))
+        }
+        "args" => {
+            arity(&label, a, 0)?;
+            let args = crate::PROGRAM_ARGS.lock().unwrap().clone();
+            Ok(Value::List(args.into_iter().map(Value::String).collect()))
         }
         _ => Err(format!("System has no function '{}'.", name)),
     }

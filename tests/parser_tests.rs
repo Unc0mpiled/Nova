@@ -103,7 +103,54 @@ fn strip_statement(statement: Statement) -> Statement {
             member,
             value: strip_expression(value),
         },
+        Statement::Try {
+            body,
+            catches,
+            finally_body,
+        } => Statement::Try {
+            body: body.into_iter().map(strip_statement).collect(),
+            catches: catches
+                .into_iter()
+                .map(|catch| nova::ast::CatchClause {
+                    category: catch.category,
+                    variable: catch.variable,
+                    body: catch.body.into_iter().map(strip_statement).collect(),
+                })
+                .collect(),
+            finally_body: finally_body
+                .map(|body| body.into_iter().map(strip_statement).collect()),
+        },
+        Statement::Raise { value, category } => Statement::Raise {
+            value: strip_expression(value),
+            category,
+        },
         Statement::Stop => Statement::Stop,
+        Statement::Class {
+            name,
+            methods,
+            attributes,
+        } => Statement::Class {
+            name,
+            methods: methods
+                .iter()
+                .map(|method| nova::ast::ClassMethod {
+                    name: method.name.clone(),
+                    parameters: method.parameters.clone(),
+                    body: method
+                        .body
+                        .iter()
+                        .map(|statement| strip_statement(statement.clone()))
+                        .collect(),
+                })
+                .collect(),
+            attributes: attributes
+                .iter()
+                .map(|attribute| nova::ast::ClassAttribute {
+                    name: attribute.name.clone(),
+                    value: strip_expression(attribute.value.clone()),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -152,6 +199,10 @@ fn strip_expression(expression: Expression) -> Expression {
         },
         Expression::Grouped(expression) => {
             Expression::Grouped(Box::new(strip_expression(*expression)))
+        }
+        Expression::Lambda { parameters, body } => Expression::Lambda {
+            parameters,
+            body: Box::new(strip_expression(*body)),
         }
     }
 }

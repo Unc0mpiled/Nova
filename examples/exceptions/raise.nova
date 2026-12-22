@@ -1,0 +1,11 @@
+function validate(value):
+    if value < 0:
+        raise "Value cannot be negative"
+
+    return value
+
+try:
+    validated = validate(-5)
+catch error:
+    print(error)
+stop

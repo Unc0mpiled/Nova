@@ -126,9 +126,6 @@ mod native {
     }
     const MOUSE: u32 = 0;
     const KEYBOARD: u32 = 1;
-    const DOWN: u32 = 0x0002;
-    const UP: u32 = 0x0004;
-    const MOVE: u32 = 0x0001;
     const WHEEL: u32 = 0x0800;
     const UNICODE: u32 = 0x0004;
     const KEYUP: u32 = 0x0002;

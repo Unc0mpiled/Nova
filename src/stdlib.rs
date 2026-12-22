@@ -278,6 +278,7 @@ pub fn builtin_modules() -> HashMap<String, HashMap<String, Value>> {
                 "environment",
                 "set_environment",
                 "available_parallelism",
+                "args",
             ][..],
         ),
         ("JSON", &["parse", "stringify", "read", "write"][..]),
@@ -1391,11 +1392,14 @@ mod collections_tests {
         let source = list(vec![int(4), int(8), int(4)]);
 
         assert_eq!(
-            call_collections("first", &[source.clone()]).unwrap(),
+            call_collections("first", std::slice::from_ref(&source)).unwrap(),
             int(4)
         );
 
-        assert_eq!(call_collections("last", &[source.clone()]).unwrap(), int(4));
+        assert_eq!(
+            call_collections("last", std::slice::from_ref(&source)).unwrap(),
+            int(4)
+        );
 
         assert_eq!(
             call_collections("index_of", &[source.clone(), int(8)]).unwrap(),
@@ -1418,7 +1422,7 @@ mod collections_tests {
         let original = list(vec![int(1), int(2), int(3)]);
 
         assert_eq!(
-            call_collections("reverse", &[original.clone()]).unwrap(),
+            call_collections("reverse", std::slice::from_ref(&original)).unwrap(),
             list(vec![int(3), int(2), int(1)])
         );
 

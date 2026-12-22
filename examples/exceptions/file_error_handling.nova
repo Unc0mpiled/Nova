@@ -1,0 +1,6 @@
+try:
+    get NonexistentModule
+catch error:
+    print("Caught module load error:")
+    print(error)
+stop

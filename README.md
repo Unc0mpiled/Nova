@@ -11,8 +11,8 @@ Nova is an early development project, not yet a stable release. Cargo currently
 labels the package `0.1.0`; the language specification's `0.2` label is a design
 document revision, not a released package version. The compiler, VM, built-in
 libraries, source-file imports, and Windows UI path are implemented and covered
-by automated tests. Classes, native extensions, and packaged installers are
-not implemented.
+by automated tests. Native extensions and packaged installers are not
+implemented.
 
 ## Build and run
 
@@ -38,6 +38,10 @@ program must end with exactly one top-level `stop` statement.
   limits, and `break`.
 - Top-level functions, local scopes, recursion, zero/one/multiple returns, and
   multiple-value unpacking.
+- **Classes and objects**: class declarations, instantiation, `init`
+  constructors, instance attributes and methods, automatic method binding,
+  `self` behavior, class attributes, attribute assignment and mutation, and
+  independent instances.
 - Nested list and dictionary indexing, assignment, and compound assignment.
 - `int()`, `float()`, `str()`, and `bool()` conversions.
 - Built-in `Math`, `Time`, `String`, and `Collections` modules imported with

@@ -1,0 +1,8 @@
+class Point:
+    function init(self, x, y):
+        self.x = x
+        self.y = y
+
+    function distance(self):
+        return(self.x + self.y)
+stop

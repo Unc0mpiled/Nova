@@ -68,7 +68,7 @@ fn process_find_returns_all_matching_process_records() {
                 .any(|(k, v)| k == &Value::from("running") && v == &Value::Bool(true))
         );
     }
-    assert!(found.len() >= 1);
+    assert!(!found.is_empty());
 
     let missing = call_with(
         "Process",
@@ -255,7 +255,7 @@ fn process_pid_pids_multiple_matches_are_predictable() {
     // arbitrarily (returns none), while pids() returns both.
     let powershell =
         std::path::PathBuf::from("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    let mut children = (0..2)
+    let children = (0..2)
         .map(|_| {
             std::process::Command::new(&powershell)
                 .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 15"])
@@ -630,6 +630,7 @@ fn builtin_registry_exposes_each_implemented_module_and_export() {
                 "environment",
                 "set_environment",
                 "available_parallelism",
+                "args",
             ],
         ),
         ("JSON", vec!["parse", "stringify", "read", "write"]),
@@ -1058,7 +1059,7 @@ fn windows_library_exports_are_inspectable_and_handles_unload() {
         Value::Bool(true)
     );
     assert_eq!(
-        call_with("Windows.Library", "unload", &[handle.clone()]).unwrap(),
+        call_with("Windows.Library", "unload", std::slice::from_ref(&handle)).unwrap(),
         Value::None
     );
     assert!(
@@ -1197,7 +1198,7 @@ fn files_directories_paths_and_json_have_real_behavior() {
 
     assert!(matches!(json, Value::Dictionary(_)));
 
-    let serialized = call_with("JSON", "stringify", &[json.clone()]).unwrap();
+    let serialized = call_with("JSON", "stringify", std::slice::from_ref(&json)).unwrap();
 
     assert!(matches!(
         serialized,

@@ -1,0 +1,7 @@
+try:
+    print("Starting operation")
+catch error:
+    print(error)
+finally:
+    print("Cleanup completed")
+stop

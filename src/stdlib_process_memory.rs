@@ -682,6 +682,7 @@ struct ParsedRegion {
     permissions: String,
 }
 
+#[allow(dead_code)]
 fn take_maps_token<'a>(line: &'a str, cursor: &mut usize) -> Option<&'a str> {
     let bytes = line.as_bytes();
     while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
@@ -694,6 +695,7 @@ fn take_maps_token<'a>(line: &'a str, cursor: &mut usize) -> Option<&'a str> {
     (*cursor > start).then(|| &line[start..*cursor])
 }
 
+#[allow(dead_code)]
 fn parse_linux_maps_line(line: &str) -> Option<ParsedRegion> {
     let mut cursor = 0;
     let range = take_maps_token(line, &mut cursor)?;

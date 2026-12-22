@@ -143,8 +143,7 @@ fn process_handles_cannot_be_freed_as_nova_allocations() {
         &nova::value::NativeFunction::new("Memory", "free"),
         &[nova::value::Value::ProcessHandle(1)],
     )
-    .err()
-    .expect("process handles must not be accepted by Memory.free");
+    .expect_err("process handles must not be accepted by Memory.free");
 
     assert!(error.contains("expects a memory handle"));
 }

@@ -1,0 +1,16 @@
+class Player:
+    function init(self, name, health):
+        self.name = name
+        self.health = health
+
+    function take_damage(self, amount):
+        self.health = self.health - amount
+
+    function get_health(self):
+        return(self.health)
+
+player = Player("Alex", 100)
+player.take_damage(25)
+print(player.name)
+print(player.get_health())
+stop

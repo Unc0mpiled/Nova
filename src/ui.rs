@@ -1386,6 +1386,7 @@ fn value_to_json(value: &Value) -> Result<JsonValue, String> {
                 Ok(json!({"$nova":"dictionary","entries":entries}))
             }
         }
+        Value::Closure { .. } => Err("Closure values cannot cross the UI bridge.".into()),
         Value::NativeFunction(_) | Value::SourceFunction { .. } => {
             Err("Function values cannot cross the UI bridge.".into())
         }
@@ -1394,6 +1395,9 @@ fn value_to_json(value: &Value) -> Result<JsonValue, String> {
         }
         Value::UiWindow(_) | Value::UiComponent(_) => {
             Err("UI handles cannot cross the UI bridge.".into())
+        }
+        Value::ClassReference(_) | Value::Instance { .. } | Value::BoundMethod { .. } => {
+            Err("Class and instance values cannot cross the UI bridge.".into())
         }
     }
 }

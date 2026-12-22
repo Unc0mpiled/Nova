@@ -356,6 +356,10 @@ impl Generator {
                 }
             }
             E::Call { name, arguments } => self.call(name, arguments)?,
+            E::Lambda { parameters, body } => {
+                let params = parameters.join(", ");
+                format!("function({}) {}", params, self.expr(body)?)
+            }
             E::Located { .. } => unreachable!(),
         })
     }
@@ -420,9 +424,10 @@ impl Generator {
                         .and_then(|m| m.get("width").cloned())
                         .map(|w| format!("UDim2.new(0,{},0,0)", w))
                         .unwrap_or_else(|| "UDim2.new(1,0,0,0)".into());
+                    let name_lit = format!("\"{}\"", name);
                     format!(
                         "(function() local frame=Instance.new(\"Frame\"); frame.Name={}; frame.BackgroundTransparency=1; frame.Size={}; frame.AutomaticSize=Enum.AutomaticSize.Y; frame.Parent={}; local layout=Instance.new(\"UIListLayout\"); layout.FillDirection=Enum.FillDirection.{}; layout.Padding=UDim.new(0,{}); layout.SortOrder=Enum.SortOrder.LayoutOrder; layout.Parent=frame; novaHandles[{}]=frame; return frame end)()",
-                        format!("\"{}\"", name),
+                        name_lit,
                         width,
                         parent,
                         if axis == "\"row\"" {

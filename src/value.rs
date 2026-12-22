@@ -1,4 +1,15 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+/// A compiled Nova function, referenced by name from the VM's function table.
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub parameters: Vec<String>,
+    pub entry_point: usize,
+    pub end_point: usize,
+}
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -11,6 +22,20 @@ pub enum Value {
     NativeFunction(NativeFunction),
     SourceFunction { module: String, name: String },
     ModuleReference(String),
+    ClassReference(String),
+    Closure {
+        function: Function,
+        captured: Arc<Mutex<HashMap<String, Value>>>,
+    },
+    Instance {
+        class_name: String,
+        attributes: Arc<Mutex<Vec<(String, Value)>>>,
+    },
+    BoundMethod {
+        instance: Box<Value>,
+        class_name: String,
+        method_name: String,
+    },
     MemoryHandle(u64),
     ProcessHandle(u64),
     UiWindow(u64),
@@ -44,7 +69,11 @@ impl Value {
             Value::Dictionary(_) => "Dictionary",
             Value::NativeFunction(_) => "Function",
             Value::SourceFunction { .. } => "Function",
+            Value::Closure { .. } => "Function",
             Value::ModuleReference(_) => "Module",
+            Value::ClassReference(_) => "Class",
+            Value::Instance { .. } => "Instance",
+            Value::BoundMethod { .. } => "Function",
             Value::MemoryHandle(_) => "MemoryHandle",
             Value::ProcessHandle(_) => "ProcessHandle",
             Value::UiWindow(_) => "Window",
@@ -88,6 +117,9 @@ impl Value {
                 key.validate_finite()?;
                 value.validate_finite()
             }),
+            Value::Instance { attributes, .. } => {
+                attributes.lock().unwrap().iter().try_for_each(|(_, value)| value.validate_finite())
+            }
             _ => Ok(()),
         }
     }
@@ -114,7 +146,11 @@ impl Value {
             Value::Dictionary(_) => Err("Cannot convert Dictionary to Int".to_string()),
             Value::NativeFunction(_) => Err("Cannot convert Function to Int".to_string()),
             Value::SourceFunction { .. } => Err("Cannot convert Function to Int".to_string()),
+            Value::Closure { .. } => Err("Cannot convert Function to Int".to_string()),
             Value::ModuleReference(_) => Err("Cannot convert Module to Int".to_string()),
+            Value::ClassReference(_) => Err("Cannot convert Class to Int".to_string()),
+            Value::Instance { .. } => Err("Cannot convert Instance to Int".to_string()),
+            Value::BoundMethod { .. } => Err("Cannot convert Function to Int".to_string()),
             Value::MemoryHandle(_) => Err("Cannot convert MemoryHandle to Int".to_string()),
             Value::ProcessHandle(_) => Err("Cannot convert ProcessHandle to Int".to_string()),
             Value::UiWindow(_) | Value::UiComponent(_) => {
@@ -144,7 +180,11 @@ impl Value {
             Value::Dictionary(_) => Err("Cannot convert Dictionary to Float".to_string()),
             Value::NativeFunction(_) => Err("Cannot convert Function to Float".to_string()),
             Value::SourceFunction { .. } => Err("Cannot convert Function to Float".to_string()),
+            Value::Closure { .. } => Err("Cannot convert Function to Float".to_string()),
             Value::ModuleReference(_) => Err("Cannot convert Module to Float".to_string()),
+            Value::ClassReference(_) => Err("Cannot convert Class to Float".to_string()),
+            Value::Instance { .. } => Err("Cannot convert Instance to Float".to_string()),
+            Value::BoundMethod { .. } => Err("Cannot convert Function to Float".to_string()),
             Value::MemoryHandle(_) => Err("Cannot convert MemoryHandle to Float".to_string()),
             Value::ProcessHandle(_) => Err("Cannot convert ProcessHandle to Float".to_string()),
             Value::UiWindow(_) | Value::UiComponent(_) => {
@@ -160,15 +200,19 @@ impl Value {
             Value::Float(value) => value.to_string(),
             Value::String(value) => value.clone(),
             Value::Bool(value) => value.to_string(),
-            Value::List(_)
-            | Value::Dictionary(_)
-            | Value::NativeFunction(_)
-            | Value::SourceFunction { .. }
-            | Value::ModuleReference(_)
-            | Value::MemoryHandle(_)
-            | Value::ProcessHandle(_)
-            | Value::UiWindow(_)
-            | Value::UiComponent(_) => self.to_string(),
+        Value::List(_)
+        | Value::Dictionary(_)
+        | Value::NativeFunction(_)
+        | Value::SourceFunction { .. }
+        | Value::Closure { .. }
+        | Value::ModuleReference(_)
+        | Value::ClassReference(_)
+        | Value::Instance { .. }
+        | Value::BoundMethod { .. }
+        | Value::MemoryHandle(_)
+        | Value::ProcessHandle(_)
+        | Value::UiWindow(_)
+        | Value::UiComponent(_) => self.to_string(),
             Value::None => "none".to_string(),
         }
     }
@@ -184,7 +228,11 @@ impl Value {
             Value::Dictionary(entries) => Ok(!entries.is_empty()),
             Value::NativeFunction(_) => Ok(true),
             Value::SourceFunction { .. }
+            | Value::Closure { .. }
             | Value::ModuleReference(_)
+            | Value::ClassReference(_)
+            | Value::Instance { .. }
+            | Value::BoundMethod { .. }
             | Value::MemoryHandle(_)
             | Value::ProcessHandle(_) => Ok(true),
             Value::UiWindow(_) | Value::UiComponent(_) => Ok(true),
@@ -224,7 +272,22 @@ impl fmt::Display for Value {
                 write!(f, "<native function {}.{}>", function.module, function.name)
             }
             Value::SourceFunction { module, name } => write!(f, "<function {}::{}>", module, name),
+            Value::Closure { .. } => write!(f, "<closure>"),
             Value::ModuleReference(module) => write!(f, "<module {}>", module),
+            Value::ClassReference(name) => write!(f, "<class {}>", name),
+            Value::Instance { class_name, attributes } => {
+                write!(f, "<instance of {} {{", class_name)?;
+                for (index, (key, value)) in attributes.lock().unwrap().iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", key, value)?;
+                }
+                write!(f, "}}>")
+            }
+            Value::BoundMethod { class_name, method_name, .. } => {
+                write!(f, "<bound method {}.{}>", class_name, method_name)
+            }
             Value::MemoryHandle(id) => write!(f, "<memory handle {}>", id),
             Value::ProcessHandle(id) => write!(f, "<process handle {}>", id),
             Value::UiWindow(id) => write!(f, "<UI window {}>", id),
@@ -264,6 +327,29 @@ impl PartialEq for Value {
                 },
             ) => am == bm && an == bn,
             (Value::ModuleReference(a), Value::ModuleReference(b)) => a == b,
+            (Value::ClassReference(a), Value::ClassReference(b)) => a == b,
+            (
+                Value::Instance {
+                    class_name: ac,
+                    attributes: aa,
+                },
+                Value::Instance {
+                    class_name: bc,
+                    attributes: ab,
+                },
+            ) => ac == bc && instance_attributes_equal(&aa, &ab),
+            (
+                Value::BoundMethod {
+                    instance: ai,
+                    class_name: ac,
+                    method_name: am,
+                },
+                Value::BoundMethod {
+                    instance: bi,
+                    class_name: bc,
+                    method_name: bm,
+                },
+            ) => ai == bi && ac == bc && am == bm,
             (Value::MemoryHandle(a), Value::MemoryHandle(b)) => a == b,
             (Value::ProcessHandle(a), Value::ProcessHandle(b)) => a == b,
             (Value::UiWindow(a), Value::UiWindow(b)) => a == b,
@@ -272,6 +358,16 @@ impl PartialEq for Value {
             _ => false,
         }
     }
+}
+
+/// Compares two instance attribute storages for equality.
+fn instance_attributes_equal(
+    a: &Arc<Mutex<Vec<(String, Value)>>>,
+    b: &Arc<Mutex<Vec<(String, Value)>>>,
+) -> bool {
+    let a = a.lock().unwrap();
+    let b = b.lock().unwrap();
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
 }
 
 /// Returns dictionary entries with unique keys and last-value-wins semantics.
