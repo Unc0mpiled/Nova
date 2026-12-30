@@ -158,7 +158,10 @@ pub fn extract_zip(zip_bytes: &[u8], dest: &Path) -> Result<(), String> {
     let mut reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
         .map_err(|e| format!("open zip: {e}"))?;
     if reader.len() > MAX_ENTRIES {
-        return Err(format!("zip has too many entries ({} > {MAX_ENTRIES})", reader.len()));
+        return Err(format!(
+            "zip has too many entries ({} > {MAX_ENTRIES})",
+            reader.len()
+        ));
     }
     let mut total: u64 = 0;
     for i in 0..reader.len() {
@@ -338,11 +341,8 @@ pub fn apply_wait(install_dir: &Path, stage_dir: &Path) -> Result<String, String
     if install_dir.exists() {
         copy_dir(install_dir, &backup)?;
     }
-    if let Err(e) = copy_overlay_exclude(
-        stage_dir,
-        install_dir,
-        &["nova.exe", "nova-updater.exe"],
-    ) {
+    if let Err(e) = copy_overlay_exclude(stage_dir, install_dir, &["nova.exe", "nova-updater.exe"])
+    {
         rollback(install_dir, &backup);
         return Err(format!("apply failed, rolled back: {e}"));
     }
@@ -374,7 +374,9 @@ pub fn apply_wait(install_dir: &Path, stage_dir: &Path) -> Result<String, String
         }
         Err(e) => {
             rollback(install_dir, &backup);
-            Err(format!("new installation failed verification, rolled back: {e}"))
+            Err(format!(
+                "new installation failed verification, rolled back: {e}"
+            ))
         }
     }
 }
@@ -409,7 +411,8 @@ impl UpdateConfig {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "OFFICIAL_PUBLIC_KEY_PLACEHOLDER".to_string())
         });
-        if !manifest_override && !pubkey_override
+        if !manifest_override
+            && !pubkey_override
             && (manifest_url.contains("OFFICIAL_RELEASE_URL")
                 || public_key_hex == "OFFICIAL_PUBLIC_KEY_PLACEHOLDER")
         {

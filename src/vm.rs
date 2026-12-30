@@ -83,7 +83,6 @@ impl std::error::Error for VmError {}
 
 #[derive(Debug, Clone)]
 struct ClassDef {
-    name: String,
     /// Method name -> source function reference (module is the class name).
     methods: HashMap<String, Value>,
     /// Class-level attributes.
@@ -128,6 +127,18 @@ struct LoopFrame {
     iterations: u64,
     max_iterations: Option<u64>,
     delay: Duration,
+}
+
+#[derive(Debug)]
+struct ForInFrame {
+    iterator: Value,
+}
+
+/// A unified loop entry that can be either a regular loop or a for-in loop.
+#[derive(Debug)]
+enum LoopEntry {
+    Regular(LoopFrame),
+    ForIn(ForInFrame),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +189,7 @@ pub struct Vm {
     locals: Vec<Arc<Mutex<HashMap<String, Value>>>>,
     functions: HashMap<String, Function>,
     call_frames: Vec<CallFrame>,
-    loops: Vec<LoopFrame>,
+    loops: Vec<LoopEntry>,
     output: Vec<String>,
     modules: HashMap<String, HashMap<String, Value>>,
     ui: UiRuntime,
@@ -199,7 +210,6 @@ pub struct Vm {
     current_finally_handler: Option<usize>,
     pending_redispatch: Option<(VmError, usize)>,
     fatal_error: Option<VmError>,
-    call_site: usize,
     /// Class definitions registered in this VM, keyed by class name.
     classes: HashMap<String, ClassDef>,
 }
@@ -236,17 +246,16 @@ impl Vm {
             project_root,
             source_cache: Arc::new(Mutex::new(HashMap::new())),
             import_chain: Arc::new(Mutex::new(Vec::new())),
-    single_call: false,
-    /// Captured environment for the currently executing closure, if any.
-    closure_env: None,
-    handlers: Vec::new(),
+            single_call: false,
+            // Captured environment for the currently executing closure, if any.
+            closure_env: None,
+            handlers: Vec::new(),
             current_error: None,
             caught: false,
             pending_finally: None,
             current_finally_handler: None,
             pending_redispatch: None,
             fatal_error: None,
-            call_site: 0,
             classes: HashMap::new(),
         }
     }
@@ -449,14 +458,15 @@ impl Vm {
             }
 
             Instruction::TryEnd(index) => {
-                if let Some(position) = self.handlers.iter().position(|handler| handler.index == index)
+                if let Some(position) = self
+                    .handlers
+                    .iter()
+                    .position(|handler| handler.index == index)
                 {
                     let handler = self.handlers.remove(position);
                     if let Some((variable, previous)) = handler.bound_variable {
                         match previous {
-                            Some(value) => {
-                                self.frame_set(handler.call_frame, &variable, value)
-                            }
+                            Some(value) => self.frame_set(handler.call_frame, &variable, value),
                             None => self.frame_delete(handler.call_frame, &variable),
                         }
                     }
@@ -477,16 +487,16 @@ impl Vm {
 
             Instruction::FinallyEnd => return self.finish_finally(),
 
-            Instruction::LoopStart => self.loops.push(LoopFrame {
+            Instruction::LoopStart => self.loops.push(LoopEntry::Regular(LoopFrame {
                 iterations: 0,
                 max_iterations: None,
                 delay: Duration::ZERO,
-            }),
+            })),
 
             Instruction::LoopSetLimit => {
                 let value = self.pop("set loop iteration limit")?;
                 let limit = iteration_count(&value, "Loop iteration limit")?;
-                self.current_loop_mut()?.max_iterations = Some(limit);
+                self.current_regular_loop_mut()?.max_iterations = Some(limit);
             }
 
             Instruction::LoopSetDelay => {
@@ -496,14 +506,20 @@ impl Vm {
                 let delay = Duration::try_from_secs_f64(seconds)
                     .map_err(|_| VmError::new("Loop delay is too large."))?;
 
-                self.current_loop_mut()?.delay = delay;
+                self.current_regular_loop_mut()?.delay = delay;
             }
 
             Instruction::LoopLimitCheck(target) => {
                 let frame = self
                     .loops
-                    .last()
+                    .last_mut()
                     .ok_or_else(|| VmError::new("Loop limit check has no active loop."))?;
+
+                let LoopEntry::Regular(frame) = frame else {
+                    return Err(VmError::new(
+                        "Loop limit check has a for-in loop as its innermost loop.",
+                    ));
+                };
 
                 if frame
                     .max_iterations
@@ -519,8 +535,14 @@ impl Vm {
 
                 let frame = self
                     .loops
-                    .last()
+                    .last_mut()
                     .ok_or_else(|| VmError::new("Loop check has no active loop."))?;
+
+                let LoopEntry::Regular(frame) = frame else {
+                    return Err(VmError::new(
+                        "Loop check has a for-in loop as its innermost loop.",
+                    ));
+                };
 
                 let keep_running = repeat_value(&value, frame.iterations)?;
 
@@ -533,7 +555,7 @@ impl Vm {
             }
 
             Instruction::LoopEnd(target) => {
-                let frame = self.current_loop_mut()?;
+                let frame = self.current_regular_loop_mut()?;
 
                 frame.iterations = frame
                     .iterations
@@ -555,6 +577,64 @@ impl Vm {
                 }
 
                 self.loops.pop();
+                self.jump(target)?;
+            }
+
+            Instruction::Continue(target) => {
+                if self.begin_pending_finally(FinallyAction::Break(target)) {
+                    return Ok(());
+                }
+
+                let loop_base = self.call_frames.last().map_or(0, |frame| frame.loop_base);
+
+                if self.loops.len() <= loop_base {
+                    return Err(VmError::new(
+                        "'continue' has no active loop in this function.",
+                    ));
+                }
+
+                // For continue, we jump to the loop condition check (target)
+                // but we don't pop the loop frame - the loop continues
+                self.jump(target)?;
+            }
+
+            Instruction::ForInStart => {
+                // Pop the iterable and create an iterator
+                let iterable = self.pop("for-in iterable")?;
+                let iterator = self.make_iterator(iterable)?;
+                self.loops.push(LoopEntry::ForIn(ForInFrame { iterator }));
+            }
+
+            Instruction::ForInIter(target) => {
+                // Check if we have an active for-in loop
+                let frame = self
+                    .loops
+                    .last_mut()
+                    .ok_or_else(|| VmError::new("ForInIter has no active for-in loop."))?;
+
+                let LoopEntry::ForIn(for_in) = frame else {
+                    return Err(VmError::new(
+                        "ForInIter has a regular loop as its innermost loop.",
+                    ));
+                };
+
+                // Get the next item from the iterator
+                match iterator_next(&mut for_in.iterator) {
+                    Ok(Some(item)) => {
+                        // Push the item for the loop variable to store
+                        self.stack.push(item);
+                    }
+                    Ok(None) => {
+                        // Iterator exhausted, jump to end
+                        self.loops.pop();
+                        self.jump(target)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            Instruction::ForInEnd(target) => {
+                // Jump back to ForInIter
                 self.jump(target)?;
             }
 
@@ -611,7 +691,6 @@ impl Vm {
                 self.classes.insert(
                     name.clone(),
                     ClassDef {
-                        name: name.clone(),
                         methods: method_table,
                         attributes: attribute_table,
                     },
@@ -621,11 +700,8 @@ impl Vm {
             }
 
             Instruction::MakeClosure { function } => {
-                let func = self
-                    .functions
-                    .get(&function)
-                    .cloned()
-                    .ok_or_else(|| {
+                let func =
+                    self.functions.get(&function).cloned().ok_or_else(|| {
                         VmError::new(format!("Undefined function '{}'.", function))
                     })?;
 
@@ -647,7 +723,10 @@ impl Vm {
                     }
                 }
 
-                self.stack.push(Value::Closure { function: func, captured });
+                self.stack.push(Value::Closure {
+                    function: func,
+                    captured,
+                });
             }
 
             Instruction::CallFunction {
@@ -711,9 +790,7 @@ impl Vm {
                             ));
                         }
                         let Value::String(member) = &indices[0] else {
-                            return Err(VmError::new(
-                                "Module member names must be strings.",
-                            ));
+                            return Err(VmError::new("Module member names must be strings."));
                         };
                         let path = PathBuf::from(key.clone());
                         let mut cache = self
@@ -730,8 +807,7 @@ impl Vm {
                         source.exports.insert(member.clone(), value);
                     }
                     collection => {
-                        let collection =
-                            write_index_path(collection, &indices, value)?;
+                        let collection = write_index_path(collection, &indices, value)?;
                         self.store_variable(name, collection);
                     }
                 }
@@ -813,6 +889,15 @@ impl Vm {
                 self.stack.swap(length - 1, length - 2);
             }
 
+            Instruction::HasLocal(name) => {
+                let exists = self
+                    .locals
+                    .last()
+                    .map(|locals| locals.lock().unwrap().contains_key(&name))
+                    .unwrap_or(false);
+                self.stack.push(Value::Bool(exists));
+            }
+
             Instruction::Print { argument_count } => {
                 let arguments = self.pop_many(argument_count, "print")?;
 
@@ -841,8 +926,7 @@ impl Vm {
             Instruction::ImportItems { module, items } => self.import_items(&module, &items)?,
             Instruction::StoreModuleMember { module, member } => {
                 let value = self.pop("assign module member")?;
-                let Some(Value::ModuleReference(key)) = self.lookup_variable(&module)
-                else {
+                let Some(Value::ModuleReference(key)) = self.lookup_variable(&module) else {
                     return Err(VmError::new(format!(
                         "'{}' is not a source module namespace.",
                         module
@@ -1113,10 +1197,21 @@ impl Vm {
     }
 
     fn read_module_index(&self, collection: &Value, index: &Value) -> Result<Value, VmError> {
-        if let (Value::Instance { class_name, attributes }, Value::String(attr)) = (collection, index)
+        if let (
+            Value::Instance {
+                class_name,
+                attributes,
+            },
+            Value::String(attr),
+        ) = (collection, index)
         {
             // Instance attributes take precedence over class attributes/methods.
-            if let Some((_, value)) = attributes.lock().unwrap().iter().rev().find(|(key, _)| key == attr)
+            if let Some((_, value)) = attributes
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(key, _)| key == attr)
             {
                 return Ok(value.clone());
             }
@@ -1282,35 +1377,57 @@ impl Vm {
             return self.enter_function(&function, arguments, None, name);
         }
 
-            // 2. Dotted call: `obj.method(args)` or `module.func(args)`.
-            //    The receiver was prepended as the first argument by the compiler.
-            if let Some((receiver, method_name)) = name.split_once('.') {
-                let mut receiver_value = self.lookup_variable(receiver);
-                
-                // Check if receiver is an instance
-                if let Some(Value::Instance { class_name, .. }) = &receiver_value {
-                    let class_name = class_name.clone();
-                    let instance_value = receiver_value.take().unwrap();
-                    let method_args = arguments[1..].to_vec();
-                    return self.call_method(&class_name, &method_name, instance_value, method_args);
-                }
-                
-                // Check if receiver is a module dictionary
-                if let Some(Value::Dictionary(exports)) = receiver_value {
-                    if let Some(Value::SourceFunction { module, name }) = dictionary_get_string(&exports, method_name) {
-                        // Module function call: drop the receiver (first argument)
-                        let func_args = arguments[1..].to_vec();
-                        return self.call_source_function(module, name, func_args);
-                    }
-                    if let Some(Value::NativeFunction(function)) = dictionary_get_string(&exports, method_name) {
-                        let call_args = self.prepare_call_args(method_name, &arguments);
-                        let value = crate::stdlib::call(&function, &call_args).map_err(VmError::new)?;
-                        self.stack.push(value);
-                        return Ok(());
-                    }
-                    // If not found in this module dictionary, fall through to other handlers
-                }
+        // 2. Dotted call: `obj.method(args)` or `module.func(args)`.
+        //    The receiver was prepended as the first argument by the compiler.
+        if let Some((receiver, method_name)) = name.split_once('.') {
+            let mut receiver_value = self.lookup_variable(receiver);
+
+            // Check if receiver is an instance
+            if let Some(Value::Instance { class_name, .. }) = &receiver_value {
+                let class_name = class_name.clone();
+                let instance_value = receiver_value.take().unwrap();
+                let method_args = arguments[1..].to_vec();
+                return self.call_method(&class_name, method_name, instance_value, method_args);
             }
+
+            // Check if receiver is a module dictionary
+            if let Some(Value::Dictionary(exports)) = receiver_value {
+                if let Some(Value::SourceFunction { module, name }) =
+                    dictionary_get_string(&exports, method_name)
+                {
+                    // Module function call: drop the receiver (first argument)
+                    let func_args = arguments[1..].to_vec();
+                    return self.call_source_function(module, name, func_args);
+                }
+                if let Some(Value::NativeFunction(function)) =
+                    dictionary_get_string(&exports, method_name)
+                {
+                    let call_args = self.prepare_call_args(name, &arguments);
+                    let value = if function.module == "UI" {
+                        let arities: HashMap<_, _> = self
+                            .functions
+                            .iter()
+                            .map(|(name, function)| (name.clone(), function.parameters.len()))
+                            .collect();
+
+                        self.ui
+                            .call(function, &call_args, |callback| {
+                                arities.get(callback).copied()
+                            })
+                            .map_err(VmError::new)?
+                    } else if function.module == "Draw" {
+                        self.ui
+                            .draw_call(&function.name, &call_args)
+                            .map_err(VmError::new)?
+                    } else {
+                        crate::stdlib::call(function, &call_args).map_err(VmError::new)?
+                    };
+                    self.stack.push(value);
+                    return Ok(());
+                }
+                // If not found in this module dictionary, fall through to other handlers
+            }
+        }
 
         // 3. Native function (possibly stored in a variable or reached through a
         //    module namespace).
@@ -1330,7 +1447,9 @@ impl Vm {
                     })
                     .map_err(VmError::new)?
             } else if native.module == "Draw" {
-                self.ui.draw_call(&native.name, &call_args).map_err(VmError::new)?
+                self.ui
+                    .draw_call(&native.name, &call_args)
+                    .map_err(VmError::new)?
             } else {
                 crate::stdlib::call(&native, &call_args).map_err(VmError::new)?
             };
@@ -1363,7 +1482,8 @@ impl Vm {
             return self.call_callable_value(callee, arguments);
         }
 
-        return Err(VmError::new(format!("Undefined function '{}'.", name)).with_category("undefined_function"));
+        Err(VmError::new(format!("Undefined function '{}'.", name))
+            .with_category("undefined_function"))
     }
 
     /// Enters a source function, pushing a new call frame and jumping to its
@@ -1377,6 +1497,9 @@ impl Vm {
         constructor_instance: Option<Value>,
         name: &str,
     ) -> Result<(), VmError> {
+        // Strict arity check. Default parameter values are filled in by the
+        // compiler at each call site (including constructor calls) before
+        // reaching the VM, so the VM always receives the full argument count.
         if function.parameters.len() != arguments.len() {
             return Err(VmError::new(format!(
                 "Function '{}' expects {} arguments but received {}.",
@@ -1435,6 +1558,7 @@ impl Vm {
         for (param, arg) in function.parameters.iter().zip(arguments) {
             locals.insert(param.clone(), arg);
         }
+        // Remaining parameters without arguments will be handled by prologue.
         let locals = Arc::new(Mutex::new(locals));
 
         self.call_frames.push(CallFrame {
@@ -1484,13 +1608,11 @@ impl Vm {
             Value::Closure { function, captured } => {
                 self.enter_closure(&function, captured, arguments, "<closure>")
             }
-            other => Err(
-                VmError::new(format!(
-                    "Value of type '{}' is not callable.",
-                    other.type_name()
-                ))
-                .with_category("undefined_function"),
-            ),
+            other => Err(VmError::new(format!(
+                "Value of type '{}' is not callable.",
+                other.type_name()
+            ))
+            .with_category("undefined_function")),
         }
     }
 
@@ -1507,15 +1629,12 @@ impl Vm {
             .classes
             .get(class_name)
             .ok_or_else(|| VmError::new(format!("Unknown class '{}'.", class_name)))?;
-        let method = class
-            .methods
-            .get(method_name)
-            .ok_or_else(|| {
-                VmError::new(format!(
-                    "Class '{}' has no method '{}'.",
-                    class_name, method_name
-                ))
-            })?;
+        let method = class.methods.get(method_name).ok_or_else(|| {
+            VmError::new(format!(
+                "Class '{}' has no method '{}'.",
+                class_name, method_name
+            ))
+        })?;
         let Value::SourceFunction { name: mangled, .. } = method else {
             return Err(VmError::new(format!("'{}' is not a method.", method_name)));
         };
@@ -1544,7 +1663,10 @@ impl Vm {
 
         let attributes = Arc::new(Mutex::new(Vec::new()));
         for (key, value) in &class.attributes {
-            attributes.lock().unwrap().push((key.clone(), value.clone()));
+            attributes
+                .lock()
+                .unwrap()
+                .push((key.clone(), value.clone()));
         }
         let instance = Value::Instance {
             class_name: class_name.to_string(),
@@ -1554,13 +1676,10 @@ impl Vm {
         // Run the `init` constructor, if defined, passing the new instance as
         // `self`. The constructed instance (not the constructor's return value)
         // is the result of the instantiation expression.
-        if let Some(init_mangled) = class
-            .methods
-            .get("init")
-            .and_then(|value| match value {
-                Value::SourceFunction { name, .. } => Some(name.clone()),
-                _ => None,
-            }) {
+        if let Some(init_mangled) = class.methods.get("init").and_then(|value| match value {
+            Value::SourceFunction { name, .. } => Some(name.clone()),
+            _ => None,
+        }) {
             if let Some(function) = self.functions.get(&init_mangled).cloned() {
                 let mut all_args = vec![instance.clone()];
                 all_args.extend(arguments);
@@ -1615,7 +1734,8 @@ impl Vm {
 
     fn call_builtin(&mut self, name: &str, arguments: &[Value]) -> Result<(), VmError> {
         if !matches!(name, "int" | "float" | "str" | "bool" | "len") {
-            return Err(VmError::new(format!("Undefined function '{}'.", name)).with_category("undefined_function"));
+            return Err(VmError::new(format!("Undefined function '{}'.", name))
+                .with_category("undefined_function"));
         }
 
         if arguments.len() != 1 {
@@ -1780,43 +1900,6 @@ impl Vm {
         }
     }
 
-    fn return_from_function(&mut self, value_count: usize) -> Result<(), VmError> {
-        let values = self.pop_many(value_count, "return")?;
-
-        let frame = self
-            .call_frames
-            .pop()
-            .ok_or_else(|| VmError::new("'return' executed outside a function."))?;
-
-        self.locals
-            .pop()
-            .ok_or_else(|| VmError::new("Function local scope is missing."))?;
-
-        self.stack.truncate(frame.stack_base);
-
-        let value = match values.len() {
-            0 => Value::None,
-            1 => values.into_iter().next().unwrap(),
-            _ => Value::List(values),
-        };
-
-        if !frame.ui_callback {
-            self.stack.push(value);
-        }
-
-        self.loops.truncate(frame.loop_base);
-        self.ip = frame.return_ip;
-
-        if frame.ui_callback {
-            self.halted = true;
-        }
-        if self.single_call && self.call_frames.is_empty() {
-            self.halted = true;
-        }
-
-        Ok(())
-    }
-
     fn current_frame_id(&self) -> Option<usize> {
         if self.call_frames.is_empty() {
             None
@@ -1827,9 +1910,10 @@ impl Vm {
 
     fn frame_get(&self, call_frame: Option<usize>, name: &str) -> Option<Value> {
         match call_frame {
-            Some(index) => {
-                self.locals.get(index).and_then(|l| l.lock().unwrap().get(name).cloned())
-            }
+            Some(index) => self
+                .locals
+                .get(index)
+                .and_then(|l| l.lock().unwrap().get(name).cloned()),
             None => self.globals.get(name).cloned(),
         }
     }
@@ -1862,277 +1946,271 @@ impl Vm {
         }
     }
 
-/// Finds the innermost active exception handler covering `ip` in `frame`.
-///
-/// A handler is a candidate when it belongs to the current call frame and its
-/// phase is `Normal` (we are inside its try body) or `Catch` (we are inside
-/// one of its catch bodies). Handlers whose `phase` is `Finally` are skipped:
-/// their finally block is already running and must not be re-entered.
-///
-/// The convergence point (start of the finally block, or the `TryEnd` when
-/// there is no finally) separates catch bodies from the finally block, so a
-/// handler in `Catch` phase only matches while the failing instruction is
-/// still inside a catch body.
-fn find_handler(&self, frame: Option<usize>, ip: usize) -> Option<usize> {
-    self.handlers
-        .iter()
-        .enumerate()
-        .rev() // innermost handler first
-        .find_map(|(index, handler)| {
-            if handler.call_frame != frame {
-                return None;
-            }
-            let meta = &self.chunk.handlers[handler.index];
-            let convergence = meta
-                .finally
-                .unwrap_or_else(|| meta.after.saturating_sub(1));
-            match handler.phase {
-                HandlerPhase::Normal => {
-                    if handler.try_start <= ip && ip <= handler.try_end {
-                        Some(index)
-                    } else {
-                        None
-                    }
+    /// Finds the innermost active exception handler covering `ip` in `frame`.
+    ///
+    /// A handler is a candidate when it belongs to the current call frame and its
+    /// phase is `Normal` (we are inside its try body) or `Catch` (we are inside
+    /// one of its catch bodies). Handlers whose `phase` is `Finally` are skipped:
+    /// their finally block is already running and must not be re-entered.
+    ///
+    /// The convergence point (start of the finally block, or the `TryEnd` when
+    /// there is no finally) separates catch bodies from the finally block, so a
+    /// handler in `Catch` phase only matches while the failing instruction is
+    /// still inside a catch body.
+    fn find_handler(&self, frame: Option<usize>, ip: usize) -> Option<usize> {
+        self.handlers
+            .iter()
+            .enumerate()
+            .rev() // innermost handler first
+            .find_map(|(index, handler)| {
+                if handler.call_frame != frame {
+                    return None;
                 }
-                HandlerPhase::Catch => {
-                    if ip < convergence {
-                        Some(index)
-                    } else {
-                        None
+                let meta = &self.chunk.handlers[handler.index];
+                let convergence = meta.finally.unwrap_or_else(|| meta.after.saturating_sub(1));
+                match handler.phase {
+                    HandlerPhase::Normal => {
+                        if handler.try_start <= ip && ip <= handler.try_end {
+                            Some(index)
+                        } else {
+                            None
+                        }
                     }
+                    HandlerPhase::Catch => {
+                        if ip < convergence {
+                            Some(index)
+                        } else {
+                            None
+                        }
+                    }
+                    HandlerPhase::Finally => Some(index),
                 }
-                HandlerPhase::Finally => Some(index),
-            }
-        })
-}
-
-/// Removes the handler frame with the given handler index (used by `TryEnd`
-/// and when abandoning a construct whose `TryEnd` will never execute).
-fn remove_handler(&mut self, index: usize) {
-    if let Some(position) = self.handlers.iter().position(|handler| handler.index == index) {
-        self.handlers.remove(position);
+            })
     }
-}
 
-fn handle_error(&mut self, error: VmError, error_ip: usize) -> Result<(), VmError> {
-    let mut error_ip = error_ip;
+    /// Removes the handler frame with the given handler index (used by `TryEnd`
+    /// and when abandoning a construct whose `TryEnd` will never execute).
+    fn remove_handler(&mut self, index: usize) {
+        if let Some(position) = self
+            .handlers
+            .iter()
+            .position(|handler| handler.index == index)
+        {
+            self.handlers.remove(position);
+        }
+    }
 
-    loop {
-        let frame = self.current_frame_id();
+    fn handle_error(&mut self, error: VmError, error_ip: usize) -> Result<(), VmError> {
+        let mut error_ip = error_ip;
 
-        let handler_index = match self.find_handler(frame, error_ip) {
-            Some(index) => index,
-            None => {
-                if self.unwind_one_caller() {
-                    // The error crossed a function boundary: the ip relevant to
-                    // the caller is the call-site instruction that invoked the
-                    // callee, which `unwind_one_caller` already restored.
-                    error_ip = self.ip;
+        loop {
+            let frame = self.current_frame_id();
+
+            let handler_index = match self.find_handler(frame, error_ip) {
+                Some(index) => index,
+                None => {
+                    if self.unwind_one_caller() {
+                        // The error crossed a function boundary: the ip relevant to
+                        // the caller is the call-site instruction that invoked the
+                        // callee, which `unwind_one_caller` already restored.
+                        error_ip = self.ip;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+
+            let meta = &self.chunk.handlers[handler_index];
+            let error_category = error.category();
+
+            match self.handlers[handler_index].phase {
+                HandlerPhase::Normal => {
+                    // The error was raised inside the try body. Look for the first
+                    // catch clause that matches the error category, then fall back
+                    // to running the finally block (if any), then propagate.
+                    if let Some(catch_pos) = meta.catches.iter().position(|catch| {
+                        catch.category.is_none()
+                            || catch.category.as_deref() == Some(error_category)
+                    }) {
+                        let catch_clause = meta.catches[catch_pos].clone();
+                        self.enter_catch(handler_index, &catch_clause, error);
+                        return Ok(());
+                    }
+
+                    if meta.finally.is_some() {
+                        self.begin_finally_redispatch(handler_index, error, error_ip);
+                        return Ok(());
+                    }
+
+                    // No matching catch and no finally: this construct cannot
+                    // handle the error. Drop it and keep searching outward.
+                    self.remove_handler(handler_index);
                     continue;
                 }
-                return Err(error);
-            }
-        };
 
-        let meta = &self.chunk.handlers[handler_index];
-        let error_category = error.category();
+                HandlerPhase::Catch => {
+                    // The error was raised inside a catch body. The construct's
+                    // finally (if any) must run before the error propagates outward.
+                    if meta.finally.is_some() {
+                        self.begin_finally_redispatch(handler_index, error, error_ip);
+                        return Ok(());
+                    }
 
-        match self.handlers[handler_index].phase {
-            HandlerPhase::Normal => {
-                // The error was raised inside the try body. Look for the first
-                // catch clause that matches the error category, then fall back
-                // to running the finally block (if any), then propagate.
-                if let Some(catch_pos) = meta
-                    .catches
-                    .iter()
-                    .position(|catch| catch.category.is_none() || catch.category.as_deref() == Some(error_category))
-                {
-                    let catch_clause = meta.catches[catch_pos].clone();
-                    self.enter_catch(handler_index, &catch_clause, error);
-                    return Ok(());
+                    self.remove_handler(handler_index);
+                    continue;
                 }
 
-                if meta.finally.is_some() {
-                    self.begin_finally_redispatch(handler_index, error, error_ip);
-                    return Ok(());
+                HandlerPhase::Finally => {
+                    // The error was raised inside a finally block. Abandon the rest
+                    // of this finally and propagate outward.
+                    self.remove_handler(handler_index);
+                    continue;
                 }
-
-                // No matching catch and no finally: this construct cannot
-                // handle the error. Drop it and keep searching outward.
-                self.remove_handler(handler_index);
-                continue;
-            }
-
-            HandlerPhase::Catch => {
-                // The error was raised inside a catch body. The construct's
-                // finally (if any) must run before the error propagates outward.
-                if meta.finally.is_some() {
-                    self.begin_finally_redispatch(handler_index, error, error_ip);
-                    return Ok(());
-                }
-
-                self.remove_handler(handler_index);
-                continue;
-            }
-
-            HandlerPhase::Finally => {
-                // The error was raised inside a finally block. Abandon the rest
-                // of this finally and propagate outward.
-                self.remove_handler(handler_index);
-                continue;
             }
         }
     }
-}
 
-/// Enters the matching catch clause for `handler_index`. The catch variable
-/// (if any) is bound to a useful representation of the error, scoped to the
-/// catch block, and control jumps to the catch body.
-fn enter_catch(
-    &mut self,
-    handler_index: usize,
-    catch_clause: &crate::bytecode::CatchCompiled,
-    error: VmError,
-) {
-    let call_frame = self.handlers[handler_index].call_frame;
+    /// Enters the matching catch clause for `handler_index`. The catch variable
+    /// (if any) is bound to a useful representation of the error, scoped to the
+    /// catch block, and control jumps to the catch body.
+    fn enter_catch(
+        &mut self,
+        handler_index: usize,
+        catch_clause: &crate::bytecode::CatchCompiled,
+        error: VmError,
+    ) {
+        let call_frame = self.handlers[handler_index].call_frame;
 
-    if let Some(variable) = &catch_clause.variable {
-        let previous = self.frame_get(call_frame, variable);
-        self.frame_set(call_frame, variable, Value::String(error.message.clone()));
-        self.handlers[handler_index].bound_variable = Some((variable.clone(), previous));
-    }
-
-    let stack_base = self.handlers[handler_index].stack_base;
-    let locals_len = self.handlers[handler_index].locals_len;
-    let loops_len = self.handlers[handler_index].loops_len;
-    self.stack.truncate(stack_base);
-    if self.locals.len() > locals_len {
-        self.locals.truncate(locals_len);
-    }
-    if self.loops.len() > loops_len {
-        self.loops.truncate(loops_len);
-    }
-
-    self.handlers[handler_index].phase = HandlerPhase::Catch;
-    self.current_error = Some(error.clone());
-    self.caught = true;
-    self.ip = catch_clause.body;
-}
-
-/// Starts running the finally block of `handler_index` while an error is
-/// already propagating. Once the finally block finishes (`finish_finally`),
-/// the stored error is redispatched to an enclosing handler.
-fn begin_finally_redispatch(
-    &mut self,
-    handler_index: usize,
-    error: VmError,
-    error_ip: usize,
-) {
-    let finally_ip = self.chunk.handlers[handler_index]
-        .finally
-        .expect("finally required");
-
-    self.handlers[handler_index].phase = HandlerPhase::Finally;
-    self.current_error = Some(error.clone());
-    self.caught = false;
-    self.current_finally_handler = Some(handler_index);
-    self.pending_redispatch = Some((error, error_ip));
-
-    // Reset the stack/locals/loops to the state captured at TryBegin, since
-    // control is leaving the protected region.
-    let handler = &self.handlers[handler_index];
-    self.stack.truncate(handler.stack_base);
-    if self.locals.len() > handler.locals_len {
-        self.locals.truncate(handler.locals_len);
-    }
-    if self.loops.len() > handler.loops_len {
-        self.loops.truncate(handler.loops_len);
-    }
-
-    self.ip = finally_ip;
-}
-
-fn begin_pending_finally(&mut self, action: FinallyAction) -> bool {
-    let frame = self.current_frame_id();
-    let mut indices: Vec<usize> = self
-        .handlers
-        .iter()
-        .enumerate()
-        .filter(|(_, handler)| {
-            handler.call_frame == frame && self.chunk.handlers[handler.index].finally.is_some()
-        })
-        .map(|(index, _)| index)
-        .collect();
-    if indices.is_empty() {
-        return false;
-    }
-    indices.reverse(); // innermost first
-    self.pending_finally = Some(PendingFinally {
-        action,
-        handlers: indices.clone(),
-        next: 0,
-        current: indices[0],
-    });
-    self.current_finally_handler = Some(indices[0]);
-    self.ip = self.chunk.handlers[indices[0]].finally.expect("finally required");
-    true
-}
-
-fn finish_finally(&mut self) -> Result<(), VmError> {
-    // An error was propagating through this finally block: once it finishes,
-    // redispatch that error to an enclosing handler.
-    if let Some((error, error_ip)) = self.pending_redispatch.take() {
-        if let Some(index) = self.current_finally_handler.take() {
-            // The construct's `TryEnd` will never execute, so drop the
-            // handler frame here to avoid leaking handler state.
-            self.remove_handler(index);
+        if let Some(variable) = &catch_clause.variable {
+            let previous = self.frame_get(call_frame, variable);
+            self.frame_set(call_frame, variable, Value::String(error.message.clone()));
+            self.handlers[handler_index].bound_variable = Some((variable.clone(), previous));
         }
+
+        let stack_base = self.handlers[handler_index].stack_base;
+        let locals_len = self.handlers[handler_index].locals_len;
+        let loops_len = self.handlers[handler_index].loops_len;
+        self.stack.truncate(stack_base);
+        if self.locals.len() > locals_len {
+            self.locals.truncate(locals_len);
+        }
+        if self.loops.len() > loops_len {
+            self.loops.truncate(loops_len);
+        }
+
+        self.handlers[handler_index].phase = HandlerPhase::Catch;
+        self.current_error = Some(error.clone());
+        self.caught = true;
+        self.ip = catch_clause.body;
+    }
+
+    /// Starts running the finally block of `handler_index` while an error is
+    /// already propagating. Once the finally block finishes (`finish_finally`),
+    /// the stored error is redispatched to an enclosing handler.
+    fn begin_finally_redispatch(&mut self, handler_index: usize, error: VmError, error_ip: usize) {
+        let finally_ip = self.chunk.handlers[handler_index]
+            .finally
+            .expect("finally required");
+
+        self.handlers[handler_index].phase = HandlerPhase::Finally;
+        self.current_error = Some(error.clone());
         self.caught = false;
-        self.current_error = None;
-        return self.handle_error(error, error_ip);
-    }
+        self.current_finally_handler = Some(handler_index);
+        self.pending_redispatch = Some((error, error_ip));
 
-    // A return or break was deferred into this finally block: advance through
-    // the active finally handlers in order, then perform the pending action.
-    if let Some(pending) = self.pending_finally.as_mut() {
-        if self.current_finally_handler == Some(pending.current) {
-            pending.next += 1;
-            if pending.next < pending.handlers.len() {
-                let next = pending.handlers[pending.next];
-                pending.current = next;
-                self.current_finally_handler = Some(next);
-                self.ip = self.chunk.handlers[next].finally.expect("finally required");
-                return Ok(());
-            }
-            let action = pending.action.clone();
-            self.pending_finally = None;
-            self.current_finally_handler = None;
-            return match action {
-                FinallyAction::Return(values) => self.perform_return(values),
-                FinallyAction::Break(target) => self.perform_break(target),
-            };
+        // Reset the stack/locals/loops to the state captured at TryBegin, since
+        // control is leaving the protected region.
+        let handler = &self.handlers[handler_index];
+        self.stack.truncate(handler.stack_base);
+        if self.locals.len() > handler.locals_len {
+            self.locals.truncate(handler.locals_len);
         }
+        if self.loops.len() > handler.loops_len {
+            self.loops.truncate(handler.loops_len);
+        }
+
+        self.ip = finally_ip;
     }
 
-    // Normal completion of a finally block (try body or catch body completed
-    // normally and jumped here). The error, if any, has been handled.
-    if self.caught {
-        self.current_error = None;
-        self.caught = false;
+    fn begin_pending_finally(&mut self, action: FinallyAction) -> bool {
+        let frame = self.current_frame_id();
+        let mut indices: Vec<usize> = self
+            .handlers
+            .iter()
+            .enumerate()
+            .filter(|(_, handler)| {
+                handler.call_frame == frame && self.chunk.handlers[handler.index].finally.is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if indices.is_empty() {
+            return false;
+        }
+        indices.reverse(); // innermost first
+        self.pending_finally = Some(PendingFinally {
+            action,
+            handlers: indices.clone(),
+            next: 0,
+            current: indices[0],
+        });
+        self.current_finally_handler = Some(indices[0]);
+        self.ip = self.chunk.handlers[indices[0]]
+            .finally
+            .expect("finally required");
+        true
     }
-    Ok(())
-}
+
+    fn finish_finally(&mut self) -> Result<(), VmError> {
+        // An error was propagating through this finally block: once it finishes,
+        // redispatch that error to an enclosing handler.
+        if let Some((error, error_ip)) = self.pending_redispatch.take() {
+            if let Some(index) = self.current_finally_handler.take() {
+                // The construct's `TryEnd` will never execute, so drop the
+                // handler frame here to avoid leaking handler state.
+                self.remove_handler(index);
+            }
+            self.caught = false;
+            self.current_error = None;
+            return self.handle_error(error, error_ip);
+        }
+
+        // A return or break was deferred into this finally block: advance through
+        // the active finally handlers in order, then perform the pending action.
+        if let Some(pending) = self.pending_finally.as_mut() {
+            if self.current_finally_handler == Some(pending.current) {
+                pending.next += 1;
+                if pending.next < pending.handlers.len() {
+                    let next = pending.handlers[pending.next];
+                    pending.current = next;
+                    self.current_finally_handler = Some(next);
+                    self.ip = self.chunk.handlers[next].finally.expect("finally required");
+                    return Ok(());
+                }
+                let action = pending.action.clone();
+                self.pending_finally = None;
+                self.current_finally_handler = None;
+                return match action {
+                    FinallyAction::Return(values) => self.perform_return(values),
+                    FinallyAction::Break(target) => self.perform_break(target),
+                };
+            }
+        }
+
+        // Normal completion of a finally block (try body or catch body completed
+        // normally and jumped here). The error, if any, has been handled.
+        if self.caught {
+            self.current_error = None;
+            self.caught = false;
+        }
+        Ok(())
+    }
 
     fn unwind_one_caller(&mut self) -> bool {
         if self.call_frames.is_empty() {
             return false;
         }
         let callee = self.call_frames.len() - 1;
-        let caller = if callee == 0 {
-            None
-        } else {
-            Some(callee - 1)
-        };
+        let caller = if callee == 0 { None } else { Some(callee - 1) };
         let call_site = self.call_frames[callee].return_ip.saturating_sub(1);
         let caller_stack_base = match caller {
             Some(index) => self.call_frames[index].stack_base,
@@ -2252,8 +2330,9 @@ fn finish_finally(&mut self) -> Result<(), VmError> {
         // environment so all closures sharing it see the change.
         if let Some(env) = &self.closure_env {
             let mut env = env.lock().unwrap();
-            if env.contains_key(&name) {
-                env.insert(name, value);
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = env.entry(name.clone())
+            {
+                entry.insert(value);
                 return;
             }
         }
@@ -2299,7 +2378,8 @@ fn finish_finally(&mut self) -> Result<(), VmError> {
 
     fn load_variable(&self, name: &str) -> Result<Value, VmError> {
         self.lookup_variable(name).ok_or_else(|| {
-            VmError::new(format!("Undefined variable '{}'.", name)).with_category("undefined_variable")
+            VmError::new(format!("Undefined variable '{}'.", name))
+                .with_category("undefined_variable")
         })
     }
 
@@ -2320,10 +2400,93 @@ fn finish_finally(&mut self) -> Result<(), VmError> {
         }
     }
 
-    fn current_loop_mut(&mut self) -> Result<&mut LoopFrame, VmError> {
+    fn current_loop_mut(&mut self) -> Result<&mut LoopEntry, VmError> {
         self.loops
             .last_mut()
             .ok_or_else(|| VmError::new("Loop instruction has no active loop."))
+    }
+
+    fn current_regular_loop_mut(&mut self) -> Result<&mut LoopFrame, VmError> {
+        match self.current_loop_mut()? {
+            LoopEntry::Regular(frame) => Ok(frame),
+            LoopEntry::ForIn(_) => Err(VmError::new(
+                "Expected a regular loop but found a for-in loop.",
+            )),
+        }
+    }
+
+    /// Creates an iterator from a value. Returns the iterator value.
+    fn make_iterator(&self, value: Value) -> Result<Value, VmError> {
+        match value {
+            Value::List(items) => Ok(Value::ListIterator {
+                list: items,
+                index: 0,
+            }),
+            Value::Dictionary(dict) => {
+                let keys: Vec<String> = dict
+                    .iter()
+                    .filter_map(|(k, _)| match k {
+                        Value::String(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                Ok(Value::DictIterator { keys, index: 0 })
+            }
+            Value::String(s) => Ok(Value::StringIterator {
+                chars: s.chars().collect(),
+                index: 0,
+            }),
+            _ => Err(VmError::new(format!(
+                "Value of type '{}' is not iterable.",
+                value.type_name()
+            ))),
+        }
+    }
+}
+
+/// Gets the next item from an iterator. Returns Ok(Some(item)), Ok(None) if exhausted, or Err.
+fn iterator_next(iterator: &mut Value) -> Result<Option<Value>, VmError> {
+    match iterator {
+        Value::ListIterator { list, index } => {
+            if *index < list.len() {
+                let item = list[*index].clone();
+                *index += 1;
+                Ok(Some(item))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::DictIterator { keys, index } => {
+            if *index < keys.len() {
+                let key = keys[*index].clone();
+                *index += 1;
+                Ok(Some(Value::String(key)))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::StringIterator { chars, index } => {
+            if *index < chars.len() {
+                let ch = chars[*index];
+                *index += 1;
+                Ok(Some(Value::String(ch.to_string())))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::RangeIterator { current, end, step } => {
+            let step = *step;
+            if (step > 0 && *current < *end) || (step < 0 && *current > *end) {
+                let item = *current;
+                *current = current
+                    .checked_add(step)
+                    .ok_or_else(|| VmError::new("Range iterator overflow."))?;
+                Ok(Some(Value::Int(item)))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(VmError::new("Invalid iterator type.")),
     }
 }
 
@@ -2428,12 +2591,16 @@ fn write_index(collection: Value, index: &Value, replacement: Value) -> Result<V
             attributes,
         } => {
             let Value::String(attribute) = index else {
-                return Err(VmError::new(
-                    "Instance attributes must be set by name.",
-                ));
+                return Err(VmError::new("Instance attributes must be set by name."));
             };
-            attributes.lock().unwrap().retain(|(key, _)| key != attribute);
-            attributes.lock().unwrap().push((attribute.clone(), replacement));
+            attributes
+                .lock()
+                .unwrap()
+                .retain(|(key, _)| key != attribute);
+            attributes
+                .lock()
+                .unwrap()
+                .push((attribute.clone(), replacement));
             Ok(Value::Instance {
                 class_name,
                 attributes,
@@ -2678,28 +2845,21 @@ mod runtime_tests {
 
     #[test]
     fn try_block_without_error_runs_normally() {
-        let vm = execute_source(
-            "x = 1\ntry:\n    x = 2\ncatch error:\n    x = 3\nstop",
-        )
-        .unwrap();
+        let vm = execute_source("x = 1\ntry:\n    x = 2\ncatch error:\n    x = 3\nstop").unwrap();
         assert_eq!(vm.globals().get("x"), Some(&Value::Int(2)));
     }
 
     #[test]
     fn caught_division_by_zero_executes_catch() {
-        let vm = execute_source(
-            "try:\n    result = 10 / 0\ncatch error:\n    result = -1\nstop",
-        )
-        .unwrap();
+        let vm = execute_source("try:\n    result = 10 / 0\ncatch error:\n    result = -1\nstop")
+            .unwrap();
         assert_eq!(vm.globals().get("result"), Some(&Value::Int(-1)));
     }
 
     #[test]
     fn catch_without_variable_works() {
-        let vm = execute_source(
-            "flag = 0\ntry:\n    raise \"boom\"\ncatch:\n    flag = 1\nstop",
-        )
-        .unwrap();
+        let vm = execute_source("flag = 0\ntry:\n    raise \"boom\"\ncatch:\n    flag = 1\nstop")
+            .unwrap();
         assert_eq!(vm.globals().get("flag"), Some(&Value::Int(1)));
     }
 
@@ -2714,15 +2874,14 @@ mod runtime_tests {
 
     #[test]
     fn catch_variable_contains_error_message() {
-        let vm = execute_source(
-            "try:\n    result = 1 / 0\ncatch error:\n    saved = error\nstop",
-        )
-        .unwrap();
-        assert!(vm
-            .globals()
-            .get("saved")
-            .map(|value| value.to_string_value().contains("Division by zero"))
-            .unwrap_or(false));
+        let vm = execute_source("try:\n    result = 1 / 0\ncatch error:\n    saved = error\nstop")
+            .unwrap();
+        assert!(
+            vm.globals()
+                .get("saved")
+                .map(|value| value.to_string_value().contains("Division by zero"))
+                .unwrap_or(false)
+        );
     }
 
     #[test]
@@ -2747,6 +2906,62 @@ mod runtime_tests {
             vm.globals().get("saved"),
             Some(&Value::String("deep".to_string()))
         );
+    }
+
+    #[test]
+    fn for_in_iterates_lists_and_strings() {
+        let vm = execute_source(
+            "sum = 0\nfor x in [1, 2, 3]:\n    sum = sum + x\ncount = 0\nfor c in \"ab\":\n    count = count + 1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("sum"), Some(&Value::Int(6)));
+        assert_eq!(vm.globals().get("count"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn for_in_iterates_dictionary_keys() {
+        let vm = execute_source(
+            "count = 0\nfor k in {\"a\": 1, \"b\": 2}:\n    count = count + 1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("count"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn for_in_break_and_continue() {
+        let vm = execute_source(
+            "count = 0\nfor x in [1, 2, 3, 4, 5]:\n    if x == 3:\n        break\n    count = count + 1\ncount2 = 0\nfor x in [1, 2, 3]:\n    if x == 2:\n        continue\n    count2 = count2 + 1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("count"), Some(&Value::Int(2)));
+        assert_eq!(vm.globals().get("count2"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn for_in_empty_collection() {
+        let vm = execute_source(
+            "count = 0\nfor x in []:\n    count = count + 1\nfor k in {}:\n    count = count + 1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("count"), Some(&Value::Int(0)));
+    }
+
+    #[test]
+    fn for_in_non_iterable_raises_error() {
+        let vm = execute_source(
+            "try:\n    for x in 42:\n        pass\ncatch error:\n    saved = error\nstop",
+        )
+        .unwrap();
+        assert!(vm.globals().get("saved").is_some());
+    }
+
+    #[test]
+    fn for_in_nested_loops() {
+        let vm = execute_source(
+            "count = 0\nfor i in [1, 2]:\n    for j in [\"a\", \"b\"]:\n        count = count + 1\nstop",
+        )
+        .unwrap();
+        assert_eq!(vm.globals().get("count"), Some(&Value::Int(4)));
     }
 
     #[test]

@@ -1,12 +1,9 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use nova::compiler;
-use nova::lexer::Lexer;
-use nova::parser::Parser;
+use nova::native::{self, BuildMode};
 use nova::updater::{self, UpdateConfig};
 use nova::version;
-use nova::vm::Vm;
 
 const USAGE: &str = "
 Nova - a small, fast programming language.
@@ -14,6 +11,8 @@ Nova - a small, fast programming language.
 Usage:
   nova run <file.nova> [args...]     Run a Nova program (with program arguments)
   nova <file.nova> [args...]         Run a Nova program
+  nova build <file.nova> [--debug|--release] [-o output]
+  nova compile <file.nova> [--debug|--release] [-o output]
   nova build <file.nova> --target roblox [-o out.luau]
   nova --version                     Print the Nova version
   nova update --check                Check for an official update (no download)
@@ -41,10 +40,12 @@ Exit codes:
 
 fn print_help() {
     print!("{USAGE}");
+    #[cfg(feature = "legacy-vm")]
+    println!("  nova legacy-run <file.nova> [args...]  Run with the opt-in legacy VM");
 }
 
 fn print_version() {
-    println!("nova {}", version::VERSION);
+    println!("nova {} (native LLVM)", version::VERSION);
 }
 
 fn doctor() -> i32 {
@@ -59,8 +60,8 @@ fn doctor() -> i32 {
         std::env::consts::ARCH
     );
     println!("Stdlib:            embedded in the executable");
-    println!("UI:                embedded webview (WebView2 runtime required by the OS)");
-    println!("Rust/Cargo:        not required at runtime (build-only dependencies)");
+    println!("Native target:     x86-64 {}", std::env::consts::OS);
+    println!("{}", native::doctor());
     println!(
         "Install directory: {}",
         updater::default_install_dir().display()
@@ -89,25 +90,31 @@ fn cfg_summary(cfg: &UpdateConfig) -> String {
     )
 }
 
-fn run_program(path: &PathBuf, program_args: &[String]) -> Result<(), String> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|error| format!("Cannot read '{}': {}", path.display(), error))?;
-    let mut lexer = Lexer::new(&source);
-    let tokens = lexer
-        .tokenize()
-        .map_err(|e| format!("{}: Lexer: {}", path.display(), e))?;
-    let program = Parser::new(tokens)
-        .parse()
-        .map_err(|e| format!("{}: Parser: {}", path.display(), e))?;
-    let chunk =
-        compiler::compile(&program).map_err(|e| format!("{}: Compiler: {}", path.display(), e))?;
-    // Expose program arguments to the script via System.args().
-    if let Ok(mut guard) = nova::PROGRAM_ARGS.lock() {
-        *guard = program_args.to_vec();
+fn run_program(path: &Path, program_args: &[String]) -> Result<(), String> {
+    let status = native::run(path, program_args)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Program exited with {status}."))
     }
-    let mut vm = Vm::with_source_path(chunk, path);
+}
+
+#[cfg(feature = "legacy-vm")]
+fn run_legacy_program(path: &Path, program_args: &[String]) -> Result<(), String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
+    let tokens = nova::lexer::Lexer::new(&source)
+        .tokenize()
+        .map_err(|e| format!("{}: Lexer: {e}", path.display()))?;
+    let program = nova::parser::Parser::new(tokens)
+        .parse()
+        .map_err(|e| format!("{}: Parser: {e}", path.display()))?;
+    let chunk = nova::compiler::compile(&program)
+        .map_err(|e| format!("{}: Compiler: {e}", path.display()))?;
+    *nova::PROGRAM_ARGS.lock().unwrap() = program_args.to_vec();
+    let mut vm = nova::vm::Vm::with_source_path(chunk, path);
     vm.run()
-        .map_err(|error| format!("{}: Runtime: {}", path.display(), error))?;
+        .map_err(|e| format!("{}: Runtime: {e}", path.display()))?;
     for line in vm.take_output() {
         println!("{line}");
     }
@@ -131,6 +138,20 @@ fn dispatch(args: &[String]) -> i32 {
             0
         }
         "doctor" => doctor(),
+        #[cfg(feature = "legacy-vm")]
+        "legacy-run" => {
+            let Some(file) = args.get(1) else {
+                eprintln!("nova legacy-run: missing <file.nova>");
+                return 2;
+            };
+            match run_legacy_program(&PathBuf::from(file), &args[2..]) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Nova error: {e}");
+                    1
+                }
+            }
+        }
         "run" => {
             let Some(file) = args.get(1) else {
                 eprintln!("nova run: missing <file.nova>");
@@ -148,6 +169,7 @@ fn dispatch(args: &[String]) -> i32 {
             }
         }
         "build" => dispatch_build(&args[1..]),
+        "compile" => dispatch_build(&args[1..]),
         "update" => dispatch_update(&args[1..]),
         other if other.ends_with(".nova") => {
             let path = PathBuf::from(other);
@@ -183,16 +205,39 @@ fn dispatch_build(args: &[String]) -> i32 {
     };
     let mut target = None;
     let mut output = None;
+    let mut mode = BuildMode::Debug;
+    let mut mode_set = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--target" => {
+                if args.get(i + 1).is_none() {
+                    eprintln!("nova build: missing target.");
+                    return 2;
+                }
                 target = args.get(i + 1).cloned();
                 i += 2;
             }
             "-o" | "--output" => {
+                if args.get(i + 1).is_none() {
+                    eprintln!("nova build: missing output path.");
+                    return 2;
+                }
                 output = args.get(i + 1).cloned().map(PathBuf::from);
                 i += 2;
+            }
+            "--debug" | "--release" => {
+                if mode_set {
+                    eprintln!("nova build: select one build mode.");
+                    return 2;
+                }
+                mode = if args[i] == "--release" {
+                    BuildMode::Release
+                } else {
+                    BuildMode::Debug
+                };
+                mode_set = true;
+                i += 1;
             }
             other => {
                 eprintln!("nova build: unknown option '{other}'");
@@ -200,8 +245,20 @@ fn dispatch_build(args: &[String]) -> i32 {
             }
         }
     }
+    if target.is_none() || target.as_deref() == Some("native") {
+        return match native::build(&PathBuf::from(input), output.as_deref(), mode) {
+            Ok(path) => {
+                println!("{}", path.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("Nova error: {e}");
+                1
+            }
+        };
+    }
     if target.as_deref() != Some("roblox") {
-        eprintln!("nova build: select an explicit target with --target roblox.");
+        eprintln!("nova build: unknown target.");
         return 2;
     }
     match nova::roblox::build_file(&PathBuf::from(input), output.as_deref()) {
@@ -373,7 +430,9 @@ fn perform_update(config: &UpdateConfig, status: &updater::UpdateStatus) -> Resu
             .arg(install_dir)
             .arg("--wait")
             .spawn();
-        println!("Update applying in the background; this process is exiting so the running executable can be replaced.");
+        println!(
+            "Update applying in the background; this process is exiting so the running executable can be replaced."
+        );
         std::process::exit(0);
     }
 

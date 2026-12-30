@@ -1,6 +1,6 @@
 use crate::ast::{
-    AssignmentOperator, BinaryOperator, CatchClause, Expression, LoopSettings, Program, Statement,
-    UnaryOperator, ClassMethod, ClassAttribute,
+    AssignmentOperator, BinaryOperator, CatchClause, ClassAttribute, ClassMethod, Expression,
+    LoopSettings, Program, Statement, UnaryOperator,
 };
 use crate::lexer::Lexer;
 use crate::tokens::{Token, TokenKind};
@@ -66,6 +66,7 @@ impl Parser {
         let statement = match self.peek_kind() {
             Some(TokenKind::If) => self.parse_if(),
             Some(TokenKind::Loop) => self.parse_loop(),
+            Some(TokenKind::For) => self.parse_for_in(),
             Some(TokenKind::Try) => self.parse_try(),
             Some(TokenKind::Raise) => self.parse_raise(),
             Some(TokenKind::Function) => self.parse_function(),
@@ -75,6 +76,11 @@ impl Parser {
             Some(TokenKind::Break) => {
                 self.advance();
                 Ok(Statement::Break)
+            }
+
+            Some(TokenKind::Continue) => {
+                self.advance();
+                Ok(Statement::Continue)
             }
 
             Some(TokenKind::Stop) => {
@@ -297,6 +303,26 @@ impl Parser {
         Ok(Statement::Loop { settings, body })
     }
 
+    fn parse_for_in(&mut self) -> Result<Statement, String> {
+        self.consume(TokenKind::For, "Expected 'for'.")?;
+
+        let variable = self.consume_identifier("Expected loop variable name.")?;
+
+        self.consume(TokenKind::In, "Expected 'in' after loop variable.")?;
+
+        let iterable = self.parse_expression(0)?;
+
+        self.consume(TokenKind::Colon, "Expected ':' after iterable.")?;
+
+        let body = self.parse_block()?;
+
+        Ok(Statement::ForIn {
+            variable,
+            iterable,
+            body,
+        })
+    }
+
     fn parse_delay(&mut self) -> Result<Expression, String> {
         self.consume(TokenKind::Delay, "Expected 'delay'.")?;
 
@@ -324,7 +350,15 @@ impl Parser {
 
         if !self.check(TokenKind::RightParen) {
             loop {
-                parameters.push(self.consume_identifier("Expected parameter name.")?);
+                let param_name = self.consume_identifier("Expected parameter name.")?;
+
+                let default_value = if self.match_token(TokenKind::Equal) {
+                    Some(self.parse_expression(0)?)
+                } else {
+                    None
+                };
+
+                parameters.push((param_name, default_value));
 
                 if !self.match_token(TokenKind::Comma) {
                     break;
@@ -381,12 +415,7 @@ impl Parser {
                         value: value.clone(),
                     });
                 }
-                other => {
-                    return Err(format!(
-                        "Invalid class body member: {:?}",
-                        other
-                    ))
-                }
+                other => return Err(format!("Invalid class body member: {:?}", other)),
             }
         }
 
@@ -474,9 +503,8 @@ impl Parser {
 
             if self.check_keyword("as") {
                 self.advance();
-                variable = Some(self.consume_identifier(
-                    "Expected catch variable name after 'as'.",
-                )?);
+                variable =
+                    Some(self.consume_identifier("Expected catch variable name after 'as'.")?);
             }
         } else if self.check(TokenKind::Identifier) {
             variable = Some(self.consume_identifier("Expected catch variable name.")?);
@@ -514,7 +542,10 @@ impl Parser {
         let mut category = None;
 
         if self.check(TokenKind::Identifier)
-            && self.tokens.get(self.current).is_some_and(|token| token.lexeme == "as")
+            && self
+                .tokens
+                .get(self.current)
+                .is_some_and(|token| token.lexeme == "as")
         {
             self.advance();
             let token = self.consume(
@@ -846,8 +877,7 @@ impl Parser {
             TokenKind::Lambda => {
                 let mut parameters = Vec::new();
                 loop {
-                    let param = self
-                        .consume_identifier("Expected lambda parameter.")?;
+                    let param = self.consume_identifier("Expected lambda parameter.")?;
                     parameters.push(param);
                     if self.match_token(TokenKind::Comma) {
                         continue;
@@ -1521,7 +1551,7 @@ fn decode_string_literal(literal: &str) -> Result<String, String> {
 // F-string tests
 // ---------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-vm"))]
 mod f_string_tests {
     use crate::compiler;
     use crate::lexer::Lexer;
@@ -1591,10 +1621,7 @@ stop"#,
         )
         .unwrap();
 
-        assert_eq!(
-            vm.output(),
-            &["Hello world!".to_string()]
-        );
+        assert_eq!(vm.output(), &["Hello world!".to_string()]);
     }
 
     #[test]

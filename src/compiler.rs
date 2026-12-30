@@ -1,19 +1,30 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     AssignmentOperator, BinaryOperator, Expression, Program, Statement, UnaryOperator,
 };
-use crate::bytecode::{Chunk, CatchCompiled, IndexCompoundOperator, Instruction, TryHandler};
+use crate::bytecode::{CatchCompiled, Chunk, IndexCompoundOperator, Instruction, TryHandler};
 use crate::value::Value;
+
+#[derive(Debug, Clone)]
+struct FunctionMetadata {
+    parameters: Vec<(String, Option<Expression>)>,
+}
+
+type CompiledMethodInfo = (String, Vec<(String, Option<Expression>)>, usize);
+type CompiledClassInfo = (usize, usize, Vec<CompiledMethodInfo>);
 
 #[derive(Default)]
 pub struct Compiler {
     chunk: Chunk,
     loop_breaks: Vec<Vec<usize>>,
+    loop_continues: Vec<Vec<usize>>,
     function_depth: usize,
     /// Lambda expressions awaiting body compilation after `stop`.
     /// Each entry is (mangled name, parameters, body, define_function position).
     lambdas: Vec<(String, Vec<String>, Box<Expression>, usize)>,
+    /// Function metadata for default parameter handling during calls.
+    function_metadata: HashMap<String, FunctionMetadata>,
 }
 
 impl Compiler {
@@ -45,7 +56,7 @@ impl Compiler {
         // Class declarations whose method bodies must be compiled after `stop`.
         // Each entry is (statement_index, define_class_position, method_info)
         // where method_info is (mangled_name, parameters, define_function_position).
-        let mut classes: Vec<(usize, usize, Vec<(String, Vec<String>, usize)>)> = Vec::new();
+        let mut classes: Vec<CompiledClassInfo> = Vec::new();
 
         for (statement_index, statement) in program.statements.iter().enumerate() {
             match statement.unlocated() {
@@ -60,10 +71,18 @@ impl Compiler {
 
                     if parameters
                         .iter()
-                        .any(|parameter| !parameter_names.insert(parameter.as_str()))
+                        .any(|(parameter, _)| !parameter_names.insert(parameter.as_str()))
                     {
                         return Err(format!("Function '{}' has a duplicate parameter.", name));
                     }
+
+                    // Store function metadata for default parameter handling.
+                    self.function_metadata.insert(
+                        name.clone(),
+                        FunctionMetadata {
+                            parameters: parameters.clone(),
+                        },
+                    );
 
                     // The declaration is patched after its function body is compiled.
                     // Empty metadata avoids cloning the real name and parameter list twice.
@@ -93,13 +112,21 @@ impl Compiler {
                         if method
                             .parameters
                             .iter()
-                            .any(|parameter| !parameter_names.insert(parameter.as_str()))
+                            .any(|(parameter, _)| !parameter_names.insert(parameter.as_str()))
                         {
                             return Err(format!(
                                 "Class '{}' has a duplicate parameter in method '{}'.",
                                 name, method.name
                             ));
                         }
+
+                        // Store method metadata for default parameter handling.
+                        self.function_metadata.insert(
+                            mangled.clone(),
+                            FunctionMetadata {
+                                parameters: method.parameters.clone(),
+                            },
+                        );
 
                         let declaration = self.chunk.write(Instruction::DefineFunction {
                             name: String::new(),
@@ -121,12 +148,15 @@ impl Compiler {
                         name: name.to_string(),
                         methods: methods
                             .iter()
-                            .map(|method| (method.name.clone(), format!("{}.{}", name, method.name)))
+                            .map(|method| {
+                                (method.name.clone(), format!("{}.{}", name, method.name))
+                            })
                             .collect(),
                         attributes: compiled_attributes,
                     });
 
-                    self.chunk.write(Instruction::StoreVariable(name.to_string()));
+                    self.chunk
+                        .write(Instruction::StoreVariable(name.to_string()));
 
                     classes.push((statement_index, declaration, method_declarations));
                 }
@@ -156,7 +186,36 @@ impl Compiler {
             self.function_depth = 1;
             self.loop_breaks.clear();
 
+            // Generate prologue code for default parameters.
+            // For each parameter with a default, emit code to check if it was provided
+            // and if not, evaluate the default expression and store it.
+            let mut has_defaults = false;
+            for (_, default_expr) in parameters.iter() {
+                if default_expr.is_some() {
+                    has_defaults = true;
+                    break;
+                }
+            }
+
             let entry_point = self.chunk.instruction_count();
+
+            // Emit prologue for default parameters.
+            if has_defaults {
+                for (param_name, default_expr) in parameters.iter() {
+                    if let Some(default) = default_expr {
+                        // Check if the parameter local exists (was provided by caller).
+                        self.chunk.write(Instruction::HasLocal(param_name.clone()));
+                        // If not exists (false on stack), evaluate default and store.
+                        let jump_if_provided = self.chunk.write(Instruction::JumpIfTrue(0));
+                        self.compile_expression(default)?;
+                        self.chunk
+                            .write(Instruction::StoreVariable(param_name.clone()));
+                        let after_default = self.chunk.instruction_count();
+                        self.chunk
+                            .patch(jump_if_provided, Instruction::Jump(after_default))?;
+                    }
+                }
+            }
 
             for statement in body {
                 self.compile_statement(statement, false)?;
@@ -166,11 +225,13 @@ impl Compiler {
 
             let end_point = self.chunk.instruction_count();
 
+            let param_names: Vec<String> = parameters.iter().map(|(n, _)| n.clone()).collect();
+
             self.chunk.patch(
                 declaration,
                 Instruction::DefineFunction {
                     name: name.clone(),
-                    parameters: parameters.clone(),
+                    parameters: param_names,
                     entry_point,
                     end_point,
                 },
@@ -181,16 +242,17 @@ impl Compiler {
 
         // Compile class method bodies after `stop`, mirroring top-level functions.
         for (statement_index, _define_class_position, method_declarations) in classes {
-            let (_name, methods, _attributes) = match program.statements[statement_index].unlocated() {
-                Statement::Class {
-                    name,
-                    methods,
-                    attributes,
-                } => (name, methods, attributes),
-                _ => {
-                    return Err("Internal compiler error: saved class index is invalid.".into());
-                }
-            };
+            let (_name, methods, _attributes) =
+                match program.statements[statement_index].unlocated() {
+                    Statement::Class {
+                        name,
+                        methods,
+                        attributes,
+                    } => (name, methods, attributes),
+                    _ => {
+                        return Err("Internal compiler error: saved class index is invalid.".into());
+                    }
+                };
 
             for (method, (mangled, parameters, declaration)) in
                 methods.iter().zip(method_declarations.iter())
@@ -198,7 +260,32 @@ impl Compiler {
                 self.function_depth = 1;
                 self.loop_breaks.clear();
 
+                // Generate prologue code for default parameters in class methods.
+                let mut has_defaults = false;
+                for (_, default_expr) in parameters.iter() {
+                    if default_expr.is_some() {
+                        has_defaults = true;
+                        break;
+                    }
+                }
+
                 let entry_point = self.chunk.instruction_count();
+
+                // Emit prologue for default parameters.
+                if has_defaults {
+                    for (param_name, default_expr) in parameters.iter() {
+                        if let Some(default) = default_expr {
+                            self.chunk.write(Instruction::HasLocal(param_name.clone()));
+                            let jump_if_provided = self.chunk.write(Instruction::JumpIfTrue(0));
+                            self.compile_expression(default)?;
+                            self.chunk
+                                .write(Instruction::StoreVariable(param_name.clone()));
+                            let after_default = self.chunk.instruction_count();
+                            self.chunk
+                                .patch(jump_if_provided, Instruction::Jump(after_default))?;
+                        }
+                    }
+                }
 
                 for statement in &method.body {
                     self.compile_statement(statement, false)?;
@@ -208,11 +295,13 @@ impl Compiler {
 
                 let end_point = self.chunk.instruction_count();
 
+                let param_names: Vec<String> = parameters.iter().map(|(n, _)| n.clone()).collect();
+
                 self.chunk.patch(
                     *declaration,
                     Instruction::DefineFunction {
                         name: mangled.clone(),
-                        parameters: parameters.clone(),
+                        parameters: param_names,
                         entry_point,
                         end_point,
                     },
@@ -224,8 +313,7 @@ impl Compiler {
 
         // Compile lambda bodies after `stop`, mirroring top-level functions and
         // class methods.
-        let lambdas: Vec<(String, Vec<String>, Box<Expression>, usize)> =
-            self.lambdas.drain(..).collect();
+        let lambdas = std::mem::take(&mut self.lambdas);
         for (mangled, parameters, body, declaration) in lambdas {
             self.function_depth = 1;
             self.loop_breaks.clear();
@@ -366,7 +454,9 @@ impl Compiler {
                 finally_body,
             } => self.compile_try(body, catches, finally_body.as_deref())?,
 
-            Statement::Raise { value, category } => self.compile_raise(value, category.as_deref())?,
+            Statement::Raise { value, category } => {
+                self.compile_raise(value, category.as_deref())?
+            }
 
             Statement::Class { name, .. } => {
                 return Err(format!(
@@ -376,6 +466,12 @@ impl Compiler {
             }
 
             Statement::Loop { settings, body } => self.compile_loop(settings, body)?,
+
+            Statement::ForIn {
+                variable,
+                iterable,
+                body,
+            } => self.compile_for_in(variable, iterable, body)?,
 
             Statement::Function { name, .. } => {
                 return Err(format!(
@@ -408,6 +504,16 @@ impl Compiler {
                 let position = self.chunk.write(Instruction::Break(usize::MAX));
 
                 breaks.push(position);
+            }
+
+            Statement::Continue => {
+                let Some(continues) = self.loop_continues.last_mut() else {
+                    return Err("'continue' can only be used inside a loop.".into());
+                };
+
+                let position = self.chunk.write(Instruction::Continue(usize::MAX));
+
+                continues.push(position);
             }
 
             Statement::Import { module, item } => {
@@ -446,8 +552,7 @@ impl Compiler {
                 // handles both `obj.attr = value` (instance attributes) and
                 // module member assignment.
                 let index = self.chunk.add_constant(Value::String(member.clone()));
-                self.chunk
-                    .write(Instruction::LoadConstant(index));
+                self.chunk.write(Instruction::LoadConstant(index));
                 self.compile_expression(value)?;
                 self.chunk.write(Instruction::IndexSet {
                     name: object.clone(),
@@ -548,7 +653,8 @@ impl Compiler {
         self.chunk.write(Instruction::TryEnd(handler_index));
         let after = self.chunk.instruction_count();
 
-        self.chunk.patch(normal_jump, Instruction::Jump(convergence))?;
+        self.chunk
+            .patch(normal_jump, Instruction::Jump(convergence))?;
         for jump in catch_jumps {
             self.chunk.patch(jump, Instruction::Jump(convergence))?;
         }
@@ -567,11 +673,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_raise(
-        &mut self,
-        value: &Expression,
-        category: Option<&str>,
-    ) -> Result<(), String> {
+    fn compile_raise(&mut self, value: &Expression, category: Option<&str>) -> Result<(), String> {
         self.compile_expression(value)?;
         if let Some(category) = category {
             let index = self.chunk.add_constant(Value::String(category.to_string()));
@@ -592,9 +694,10 @@ impl Compiler {
             Expression::String(value) => Ok(Value::String(value.clone())),
             Expression::Boolean(value) => Ok(Value::Bool(*value)),
             Expression::None => Ok(Value::None),
-            _ => Err(format!(
+            _ => Err(
                 "Class attribute must be a constant value, received a non-constant expression."
-            )),
+                    .to_string(),
+            ),
         }
     }
 
@@ -632,10 +735,12 @@ impl Compiler {
         let check = self.chunk.write(Instruction::LoopCheck(usize::MAX));
 
         self.loop_breaks.push(Vec::new());
+        self.loop_continues.push(Vec::new());
 
         self.compile_block(body)?;
 
         let breaks = self.loop_breaks.pop().expect("loop context must exist");
+        let continues = self.loop_continues.pop().expect("loop context must exist");
 
         self.chunk.write(Instruction::LoopEnd(condition_start));
 
@@ -649,6 +754,60 @@ impl Compiler {
 
         for break_instruction in breaks {
             self.patch_break(break_instruction, end)?;
+        }
+
+        for continue_instruction in continues {
+            self.patch_continue(continue_instruction, condition_start)?;
+        }
+
+        Ok(())
+    }
+
+    fn compile_for_in(
+        &mut self,
+        variable: &str,
+        iterable: &Expression,
+        body: &[Statement],
+    ) -> Result<(), String> {
+        // Evaluate the iterable expression
+        self.compile_expression(iterable)?;
+
+        // Create iterator - ForInStart consumes the iterable and creates an iterator
+        self.chunk.write(Instruction::ForInStart);
+
+        let iter_start = self.chunk.instruction_count();
+
+        // ForInIter gets the next item; jumps to end if iterator exhausted
+        let iter_check = self.chunk.write(Instruction::ForInIter(usize::MAX));
+
+        // Store the loop variable
+        self.chunk
+            .write(Instruction::StoreVariable(variable.to_string()));
+
+        self.loop_breaks.push(Vec::new());
+        self.loop_continues.push(Vec::new());
+
+        self.compile_block(body)?;
+
+        let breaks = self.loop_breaks.pop().expect("loop context must exist");
+        let continues = self.loop_continues.pop().expect("loop context must exist");
+
+        // Jump back to iterator check
+        self.chunk.write(Instruction::ForInEnd(iter_start));
+
+        let end = self.chunk.instruction_count();
+
+        // Patch the iterator check to jump to end when exhausted
+        self.patch_jump(iter_check, end)?;
+
+        // Patch break/continue
+        for break_instruction in breaks {
+            self.patch_break(break_instruction, end)?;
+        }
+
+        for continue_instruction in continues {
+            // Continue jumps to the iterator check (ForInIter)
+            self.patch_continue(continue_instruction, iter_start)?;
         }
 
         Ok(())
@@ -780,20 +939,87 @@ impl Compiler {
             }
 
             Expression::Call { name, arguments } => {
-                for argument in arguments {
-                    self.compile_expression(argument)?;
+                // Check if this is a direct call to a known function with default parameters.
+                let provided_args = arguments.len();
+                let mut args_to_push = provided_args;
+
+                // Clone the default expressions we need to avoid borrow checker issues.
+                let mut defaults_to_compile: Vec<Option<Expression>> = Vec::new();
+                let mut required_params = 0;
+
+                if let Some(metadata) = self.function_metadata.get(name) {
+                    let total_params = metadata.parameters.len();
+                    required_params = metadata
+                        .parameters
+                        .iter()
+                        .filter(|(_, d)| d.is_none())
+                        .count();
+
+                    if provided_args < required_params {
+                        return Err(format!(
+                            "Function '{}' requires at least {} arguments but received {}.",
+                            name, required_params, provided_args
+                        ));
+                    }
+
+                    if provided_args < total_params {
+                        // Need to evaluate and push default values for missing arguments.
+                        // Build a list of expressions to compile for each parameter position.
+                        // For positions with explicit arguments, we'll compile those arguments.
+                        // For positions without, we'll compile the default expression.
+                        for (i, (_, default_expr)) in metadata.parameters.iter().enumerate() {
+                            if i < provided_args {
+                                // Explicit argument provided - will be compiled later
+                                defaults_to_compile.push(None);
+                            } else if let Some(default) = default_expr {
+                                // No explicit argument, use default
+                                defaults_to_compile.push(Some(default.clone()));
+                                args_to_push += 1;
+                            } else {
+                                // No explicit argument and no default - this should be caught by required_params check
+                                defaults_to_compile.push(None);
+                            }
+                        }
+                    }
+                }
+
+                if provided_args < required_params {
+                    return Err(format!(
+                        "Function '{}' requires at least {} arguments but received {}.",
+                        name, required_params, provided_args
+                    ));
+                }
+
+                // Compile arguments in parameter order.
+                // For each parameter position, compile either the explicit argument or the default.
+                let defaults_len = defaults_to_compile.len();
+                for (i, default_opt) in defaults_to_compile.into_iter().enumerate() {
+                    if let Some(default_expr) = default_opt {
+                        // No explicit argument for this position, compile default
+                        self.compile_expression(&default_expr)?;
+                    } else if i < arguments.len() {
+                        // Explicit argument provided for this position
+                        self.compile_expression(&arguments[i])?;
+                    }
+                    // If no default and no explicit argument, this position is skipped
+                    // (should not happen due to required_params check)
+                }
+
+                // If there are more explicit arguments than parameters (should not happen for direct calls),
+                // compile the remaining arguments.
+                if arguments.len() > defaults_len {
+                    for argument in arguments.iter().skip(defaults_len) {
+                        self.compile_expression(argument)?;
+                    }
                 }
 
                 self.chunk.write(Instruction::CallFunction {
                     name: name.clone(),
-                    argument_count: arguments.len(),
+                    argument_count: args_to_push,
                 });
             }
 
-            Expression::Lambda {
-                parameters,
-                body,
-            } => {
+            Expression::Lambda { parameters, body } => {
                 let mangled = format!("__lambda_{}", self.lambdas.len());
 
                 let declaration = self.chunk.write(Instruction::DefineFunction {
@@ -810,7 +1036,8 @@ impl Compiler {
                     declaration,
                 ));
 
-                self.chunk.write(Instruction::MakeClosure { function: mangled });
+                self.chunk
+                    .write(Instruction::MakeClosure { function: mangled });
             }
         }
 
@@ -865,6 +1092,8 @@ impl Compiler {
 
             Some(Instruction::LoopCheck(_)) => Instruction::LoopCheck(target),
 
+            Some(Instruction::ForInIter(_)) => Instruction::ForInIter(target),
+
             Some(instruction) => {
                 return Err(format!(
                     "Instruction at {} is not a patchable jump: {:?}.",
@@ -880,6 +1109,10 @@ impl Compiler {
 
     fn patch_break(&mut self, position: usize, target: usize) -> Result<(), String> {
         self.chunk.patch(position, Instruction::Break(target))
+    }
+
+    fn patch_continue(&mut self, position: usize, target: usize) -> Result<(), String> {
+        self.chunk.patch(position, Instruction::Continue(target))
     }
 }
 

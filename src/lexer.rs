@@ -584,11 +584,15 @@ impl Lexer {
             "repeat" => TokenKind::Repeat,
             "delay" => TokenKind::Delay,
 
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
+
             "function" => TokenKind::Function,
             "lambda" => TokenKind::Lambda,
             "class" => TokenKind::Class,
             "return" => TokenKind::Return,
             "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
             "stop" => TokenKind::Stop,
 
             "try" => TokenKind::Try,

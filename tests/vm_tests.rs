@@ -281,7 +281,7 @@ fn compile_errors_reject_return_or_break_outside_their_context() {
 }
 
 #[test]
-fn runtime_errors_cover_bad_operations_and_function_arity() {
+fn runtime_errors_and_compile_time_arity_checks_are_reported() {
     let chunk = compile_source("value = 1 / 0\nstop").unwrap();
     assert!(
         Vm::new(chunk)
@@ -291,15 +291,9 @@ fn runtime_errors_cover_bad_operations_and_function_arity() {
             .contains("Division by zero")
     );
 
-    let chunk =
-        compile_source("function add(a, b):\n    return(a + b)\nvalue = add(1)\nstop").unwrap();
-    assert!(
-        Vm::new(chunk)
-            .run()
-            .unwrap_err()
-            .to_string()
-            .contains("expects 2 arguments")
-    );
+    let error =
+        compile_source("function add(a, b):\n    return(a + b)\nvalue = add(1)\nstop").unwrap_err();
+    assert!(error.contains("requires at least 2 arguments"));
 }
 
 #[test]

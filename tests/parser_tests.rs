@@ -78,6 +78,15 @@ fn strip_statement(statement: Statement) -> Statement {
             },
             body: body.into_iter().map(strip_statement).collect(),
         },
+        Statement::ForIn {
+            variable,
+            iterable,
+            body,
+        } => Statement::ForIn {
+            variable,
+            iterable: strip_expression(iterable),
+            body: body.into_iter().map(strip_statement).collect(),
+        },
         Statement::Function {
             name,
             parameters,
@@ -91,6 +100,7 @@ fn strip_statement(statement: Statement) -> Statement {
             values.map(|values| values.into_iter().map(strip_expression).collect()),
         ),
         Statement::Break => Statement::Break,
+        Statement::Continue => Statement::Continue,
         Statement::Import { module, item } => Statement::Import { module, item },
         Statement::ImportNames { module, items } => Statement::ImportNames { module, items },
         Statement::ImportAlias { module, alias } => Statement::ImportAlias { module, alias },
@@ -117,8 +127,7 @@ fn strip_statement(statement: Statement) -> Statement {
                     body: catch.body.into_iter().map(strip_statement).collect(),
                 })
                 .collect(),
-            finally_body: finally_body
-                .map(|body| body.into_iter().map(strip_statement).collect()),
+            finally_body: finally_body.map(|body| body.into_iter().map(strip_statement).collect()),
         },
         Statement::Raise { value, category } => Statement::Raise {
             value: strip_expression(value),
@@ -203,7 +212,7 @@ fn strip_expression(expression: Expression) -> Expression {
         Expression::Lambda { parameters, body } => Expression::Lambda {
             parameters,
             body: Box::new(strip_expression(*body)),
-        }
+        },
     }
 }
 

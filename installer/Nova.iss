@@ -1,4 +1,4 @@
-﻿; Nova.iss — Professional Windows installer for Nova (per-user, no admin).
+; Nova.iss — Professional Windows installer for Nova (per-user, no admin).
 ;
 ; Build (via packaging\build-installer.ps1):
 ;   iscc /DMyAppVersion=<ver> /DSourceDir=<stage> /O<out> Nova.iss
@@ -38,7 +38,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputBaseFilename=Nova-Setup-x64
+OutputBaseFilename=Nova-Setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -60,6 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Files]
 Source: "{#SourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\{#MyAppUpdaterExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\native-toolchain\*"; DestDir: "{app}\native-toolchain"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -550,183 +551,18 @@ begin
     anything other than Nova's own shortcuts. }
 end;
 
-{ ---------- Completion / summary ---------- }
 
-function CompletionMessage: String;
-begin
-  Result := 'Nova ' + '{#MyAppVersion}' + ' has been installed.' + #13#10 + #13#10 +
-    'Location: ' + ExpandConstant('{app}') + #13#10 +
-    'Add to PATH: ' + PathStatus + #13#10 +
-    '.nova association: ' + AssocStatus + #13#10 +
-    'Start Menu shortcuts: ' + StartMenuStatus + #13#10 +
-    'Desktop shortcut: ' + DesktopStatus + #13#10 +
-    'WebView2: ' + WebView2Status() + #13#10 + #13#10 +
-    'Next steps:' + #13#10 +
-    '  - Close and reopen your terminal if you added Nova to PATH.' + #13#10 +
-    '  - nova --version' + #13#10 +
-    '  - nova hello.nova' + #13#10 + #13#10 +
-    'Note: writing HKCU\Software\Classes registers the file type, but Windows 10/11' + #13#10 +
-    'may still require Open With > Choose another app > Nova (or Settings > Default apps)' + #13#10 +
-    'before .nova files open with Nova by default.';
-end;
-
-procedure UpdateSummary;
-var
-  pathOpt, assocOpt, smOpt, deskOpt, webOpt, launchOpt: String;
-begin
-  if not Assigned(SummaryMemo) then
-    Exit;
-  if ChkPath.Checked then pathOpt := 'add to PATH' else pathOpt := 'do not add to PATH';
-  if ChkAssoc.Checked then assocOpt := 'associate' else assocOpt := 'do not associate';
-  if ChkStartMenu.Checked then smOpt := 'create' else smOpt := 'do not create';
-  if ChkDesktop.Checked then deskOpt := 'create' else deskOpt := 'do not create';
-  if ChkWebview.Checked then webOpt := 'install if missing' else webOpt := 'skip (optional)';
-  if ChkLaunch.Checked then launchOpt := 'yes' else launchOpt := 'no';
-  SummaryMemo.Text :=
-    'Installation directory: ' + ExpandConstant('{app}') + #13#10 + #13#10 +
-    'PATH: ' + pathOpt + #13#10 +
-    '.nova association: ' + assocOpt + #13#10 +
-    'Start Menu shortcuts: ' + smOpt + #13#10 +
-    'Desktop shortcut: ' + deskOpt + #13#10 +
-    'WebView2: ' + webOpt + #13#10 +
-    'Launch Nova after install: ' + launchOpt;
-end;
-
-procedure LaunchNova;
-var
-  code: Integer;
-begin
-  Exec(ExpandConstant('{app}\nova.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, code);
-end;
-
-procedure ApplyOptions;
-begin
-  SetupDone := True;
-
-  if ChkPath.Checked then
-    PathStatus := AddToPathStatus()
-  else
-    PathStatus := 'skipped';
-
-  if ChkAssoc.Checked then
-    AssocStatus := InstallAssoc()
-  else
-    AssocStatus := 'skipped';
-
-  if ChkStartMenu.Checked then
-  begin
-    if CreateStartMenuShortcuts then StartMenuStatus := 'created' else StartMenuStatus := 'failed';
-  end
-  else
-    StartMenuStatus := 'skipped';
-
-  if ChkDesktop.Checked then
-  begin
-    if CreateDesktopShortcut then DesktopStatus := 'created' else DesktopStatus := 'failed';
-  end
-  else
-    DesktopStatus := 'skipped';
-
-  if Assigned(DoneMemo) then
-    DoneMemo.Text := CompletionMessage();
-
-  { Honor "Launch Nova after installation" (the completion page also has a
-    Launch Nova button). }
-  if ChkLaunch.Checked then
-    LaunchNova();
-end;
-
-procedure InitializeWizard();
-begin
-  OptsPage := CreateCustomPage(wpSelectDir, 'Options', 'Installation Options & Dependencies');
-
-  ChkPath := TNewCheckBox.Create(OptsPage);
-  ChkPath.Parent := OptsPage.Surface;
-  ChkPath.Left := 16;
-  ChkPath.Top := 12;
-  ChkPath.Caption := 'Add Nova to my PATH (so "nova" works in any terminal)';
-  ChkPath.Checked := True;
-
-  ChkAssoc := TNewCheckBox.Create(OptsPage);
-  ChkAssoc.Parent := OptsPage.Surface;
-  ChkAssoc.Left := 16;
-  ChkAssoc.Top := 56;
-  ChkAssoc.Caption := 'Associate .nova files with Nova';
-  ChkAssoc.Checked := True;
-
-  ChkStartMenu := TNewCheckBox.Create(OptsPage);
-  ChkStartMenu.Parent := OptsPage.Surface;
-  ChkStartMenu.Left := 16;
-  ChkStartMenu.Top := 100;
-  ChkStartMenu.Caption := 'Create Start Menu shortcuts';
-  ChkStartMenu.Checked := True;
-
-  ChkDesktop := TNewCheckBox.Create(OptsPage);
-  ChkDesktop.Parent := OptsPage.Surface;
-  ChkDesktop.Left := 16;
-  ChkDesktop.Top := 144;
-  ChkDesktop.Caption := 'Create a desktop shortcut';
-  ChkDesktop.Checked := False;
-
-  ChkWebview := TNewCheckBox.Create(OptsPage);
-  ChkWebview.Parent := OptsPage.Surface;
-  ChkWebview.Left := 16;
-  ChkWebview.Top := 188;
-  ChkWebview.Caption := 'Install Microsoft WebView2 Runtime (required for Nova GUI programs; large download ~280 MB)';
-  ChkWebview.Checked := False;
-
-  ChkLaunch := TNewCheckBox.Create(OptsPage);
-  ChkLaunch.Parent := OptsPage.Surface;
-  ChkLaunch.Left := 16;
-  ChkLaunch.Top := 232;
-  ChkLaunch.Caption := 'Launch Nova after installation';
-  ChkLaunch.Checked := False;
-
-  SummaryMemo := TMemo.Create(OptsPage);
-  SummaryMemo.Parent := OptsPage.Surface;
-  SummaryMemo.ReadOnly := True;
-  SummaryMemo.ScrollBars := ssBoth;
-  SummaryMemo.WordWrap := True;
-  SummaryMemo.Left := 16;
-  SummaryMemo.Top := 280;
-  SummaryMemo.Width := 470;
-  SummaryMemo.Height := 120;
-  { The app install-dir constant is not valid during InitializeWizard; fill the summary in ssPrepare. }
-  SummaryMemo.Text := 'Options will be summarized on the next page.';
-
-  DonePage := CreateCustomPage(wpInfoAfter, 'Done', 'Installation Complete');
-  DoneMemo := TMemo.Create(DonePage);
-  DoneMemo.Parent := DonePage.Surface;
-  DoneMemo.ReadOnly := True;
-  DoneMemo.ScrollBars := ssBoth;
-  DoneMemo.WordWrap := True;
-  DoneMemo.Align := alClient;
-  DoneMemo.Text := 'Installation complete.';
-end;
-
-procedure InstallFinalize();
-begin
-  { Safety net: if the post-install hook somehow did not run, apply options.
-    The completion page itself shows the real results; never show a fake
-    success message here. }
-  if not SetupDone then
-    ApplyOptions();
-end;
-
+{ Use the standard Inno Setup pages. }
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  status: String;
 begin
-  if (CurStep = ssPreInstall) and ChkWebview.Checked and not WebView2Present then
+  if CurStep = ssPostInstall then
   begin
-    WizardForm.StatusLabel.Caption := 'Installing Microsoft WebView2 Runtime (this can take a while)...';
-    if not InstallWebView2() then
-      ShowInfo('Could not install or verify WebView2 automatically.' + #13#10 + #13#10 +
-        'Nova CLI, compiler, and VM work without it. GUI/UI programs require the WebView2 Runtime;' + #13#10 +
-        'install it later from Microsoft''s official site or rerun this installer.');
-  end
-  else if CurStep = ssInstall then
-    UpdateSummary()
-  else if CurStep = ssPostInstall then
-    ApplyOptions();
+    status := AddToPathStatus();
+    if status = 'failed' then
+      SuppressibleMsgBox('Nova was installed, but its PATH entry could not be added. Please check your user PATH.', mbInformation, MB_OK, IDOK);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -738,6 +574,3 @@ begin
     RemoveShortcuts;
   end;
 end;
-
-begin
-end.

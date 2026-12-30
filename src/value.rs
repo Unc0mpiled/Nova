@@ -20,7 +20,10 @@ pub enum Value {
     List(Vec<Value>),
     Dictionary(Vec<(Value, Value)>),
     NativeFunction(NativeFunction),
-    SourceFunction { module: String, name: String },
+    SourceFunction {
+        module: String,
+        name: String,
+    },
     ModuleReference(String),
     ClassReference(String),
     Closure {
@@ -40,6 +43,24 @@ pub enum Value {
     ProcessHandle(u64),
     UiWindow(u64),
     UiComponent(u64),
+    // Iterator types
+    ListIterator {
+        list: Vec<Value>,
+        index: usize,
+    },
+    DictIterator {
+        keys: Vec<String>,
+        index: usize,
+    },
+    StringIterator {
+        chars: Vec<char>,
+        index: usize,
+    },
+    RangeIterator {
+        current: i64,
+        end: i64,
+        step: i64,
+    },
     None,
 }
 
@@ -78,6 +99,10 @@ impl Value {
             Value::ProcessHandle(_) => "ProcessHandle",
             Value::UiWindow(_) => "Window",
             Value::UiComponent(_) => "Component",
+            Value::ListIterator { .. } => "ListIterator",
+            Value::DictIterator { .. } => "DictIterator",
+            Value::StringIterator { .. } => "StringIterator",
+            Value::RangeIterator { .. } => "RangeIterator",
             Value::None => "None",
         }
     }
@@ -117,9 +142,11 @@ impl Value {
                 key.validate_finite()?;
                 value.validate_finite()
             }),
-            Value::Instance { attributes, .. } => {
-                attributes.lock().unwrap().iter().try_for_each(|(_, value)| value.validate_finite())
-            }
+            Value::Instance { attributes, .. } => attributes
+                .lock()
+                .unwrap()
+                .iter()
+                .try_for_each(|(_, value)| value.validate_finite()),
             _ => Ok(()),
         }
     }
@@ -156,6 +183,10 @@ impl Value {
             Value::UiWindow(_) | Value::UiComponent(_) => {
                 Err("Cannot convert UI handle to Int".to_string())
             }
+            Value::ListIterator { .. }
+            | Value::DictIterator { .. }
+            | Value::StringIterator { .. }
+            | Value::RangeIterator { .. } => Err("Cannot convert Iterator to Int".to_string()),
             Value::None => Err("Cannot convert None to Int".to_string()),
         }
     }
@@ -190,6 +221,10 @@ impl Value {
             Value::UiWindow(_) | Value::UiComponent(_) => {
                 Err("Cannot convert UI handle to Float".to_string())
             }
+            Value::ListIterator { .. }
+            | Value::DictIterator { .. }
+            | Value::StringIterator { .. }
+            | Value::RangeIterator { .. } => Err("Cannot convert Iterator to Float".to_string()),
             Value::None => Err("Cannot convert None to Float".to_string()),
         }
     }
@@ -200,19 +235,23 @@ impl Value {
             Value::Float(value) => value.to_string(),
             Value::String(value) => value.clone(),
             Value::Bool(value) => value.to_string(),
-        Value::List(_)
-        | Value::Dictionary(_)
-        | Value::NativeFunction(_)
-        | Value::SourceFunction { .. }
-        | Value::Closure { .. }
-        | Value::ModuleReference(_)
-        | Value::ClassReference(_)
-        | Value::Instance { .. }
-        | Value::BoundMethod { .. }
-        | Value::MemoryHandle(_)
-        | Value::ProcessHandle(_)
-        | Value::UiWindow(_)
-        | Value::UiComponent(_) => self.to_string(),
+            Value::ListIterator { .. }
+            | Value::DictIterator { .. }
+            | Value::StringIterator { .. }
+            | Value::RangeIterator { .. }
+            | Value::List(_)
+            | Value::Dictionary(_)
+            | Value::NativeFunction(_)
+            | Value::SourceFunction { .. }
+            | Value::Closure { .. }
+            | Value::ModuleReference(_)
+            | Value::ClassReference(_)
+            | Value::Instance { .. }
+            | Value::BoundMethod { .. }
+            | Value::MemoryHandle(_)
+            | Value::ProcessHandle(_)
+            | Value::UiWindow(_)
+            | Value::UiComponent(_) => self.to_string(),
             Value::None => "none".to_string(),
         }
     }
@@ -236,6 +275,10 @@ impl Value {
             | Value::MemoryHandle(_)
             | Value::ProcessHandle(_) => Ok(true),
             Value::UiWindow(_) | Value::UiComponent(_) => Ok(true),
+            Value::ListIterator { .. }
+            | Value::DictIterator { .. }
+            | Value::StringIterator { .. }
+            | Value::RangeIterator { .. } => Ok(true),
             Value::None => Ok(false),
         }
     }
@@ -275,7 +318,10 @@ impl fmt::Display for Value {
             Value::Closure { .. } => write!(f, "<closure>"),
             Value::ModuleReference(module) => write!(f, "<module {}>", module),
             Value::ClassReference(name) => write!(f, "<class {}>", name),
-            Value::Instance { class_name, attributes } => {
+            Value::Instance {
+                class_name,
+                attributes,
+            } => {
                 write!(f, "<instance of {} {{", class_name)?;
                 for (index, (key, value)) in attributes.lock().unwrap().iter().enumerate() {
                     if index > 0 {
@@ -285,13 +331,33 @@ impl fmt::Display for Value {
                 }
                 write!(f, "}}>")
             }
-            Value::BoundMethod { class_name, method_name, .. } => {
+            Value::BoundMethod {
+                class_name,
+                method_name,
+                ..
+            } => {
                 write!(f, "<bound method {}.{}>", class_name, method_name)
             }
             Value::MemoryHandle(id) => write!(f, "<memory handle {}>", id),
             Value::ProcessHandle(id) => write!(f, "<process handle {}>", id),
             Value::UiWindow(id) => write!(f, "<UI window {}>", id),
             Value::UiComponent(id) => write!(f, "<UI component {}>", id),
+            Value::ListIterator { list, index } => {
+                write!(f, "<list iterator at index {} of {}>", index, list.len())
+            }
+            Value::DictIterator { keys, index } => {
+                write!(f, "<dict iterator at index {} of {}>", index, keys.len())
+            }
+            Value::StringIterator { chars, index } => {
+                write!(f, "<string iterator at index {} of {}>", index, chars.len())
+            }
+            Value::RangeIterator { current, end, step } => {
+                write!(
+                    f,
+                    "<range iterator current={} end={} step={}>",
+                    current, end, step
+                )
+            }
             Value::None => write!(f, "none"),
         }
     }
@@ -337,7 +403,7 @@ impl PartialEq for Value {
                     class_name: bc,
                     attributes: ab,
                 },
-            ) => ac == bc && instance_attributes_equal(&aa, &ab),
+            ) => ac == bc && instance_attributes_equal(aa, ab),
             (
                 Value::BoundMethod {
                     instance: ai,
@@ -354,6 +420,48 @@ impl PartialEq for Value {
             (Value::ProcessHandle(a), Value::ProcessHandle(b)) => a == b,
             (Value::UiWindow(a), Value::UiWindow(b)) => a == b,
             (Value::UiComponent(a), Value::UiComponent(b)) => a == b,
+            (
+                Value::ListIterator {
+                    list: al,
+                    index: ai,
+                },
+                Value::ListIterator {
+                    list: bl,
+                    index: bi,
+                },
+            ) => al == bl && ai == bi,
+            (
+                Value::DictIterator {
+                    keys: ak,
+                    index: ai,
+                },
+                Value::DictIterator {
+                    keys: bk,
+                    index: bi,
+                },
+            ) => ak == bk && ai == bi,
+            (
+                Value::StringIterator {
+                    chars: ac,
+                    index: ai,
+                },
+                Value::StringIterator {
+                    chars: bc,
+                    index: bi,
+                },
+            ) => ac == bc && ai == bi,
+            (
+                Value::RangeIterator {
+                    current: ac,
+                    end: ae,
+                    step: r#as,
+                },
+                Value::RangeIterator {
+                    current: bc,
+                    end: be,
+                    step: bs,
+                },
+            ) => ac == bc && ae == be && r#as == bs,
             (Value::None, Value::None) => true,
             _ => false,
         }

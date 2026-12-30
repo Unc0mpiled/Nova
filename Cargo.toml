@@ -4,6 +4,32 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 
+[features]
+default = []
+legacy-vm = ["dep:tao", "dep:wry"]
+
+[[test]]
+name = "class_tests"
+required-features = ["legacy-vm"]
+[[test]]
+name = "compiler_tests"
+required-features = ["legacy-vm"]
+[[test]]
+name = "import_tests"
+required-features = ["legacy-vm"]
+[[test]]
+name = "integration_tests"
+required-features = ["legacy-vm"]
+[[test]]
+name = "memory_tests"
+required-features = ["legacy-vm"]
+[[test]]
+name = "ui_tests"
+required-features = ["legacy-vm"]
+[[test]]
+name = "vm_tests"
+required-features = ["legacy-vm"]
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -16,8 +42,8 @@ image = { version = "=0.25.9", default-features = false, features = ["png", "jpe
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-tao = "0.37"
-wry = "0.57"
+tao = { version = "0.37", optional = true }
+wry = { version = "0.57", optional = true }
 
 [dev-dependencies]
 

@@ -101,7 +101,11 @@ fn main() {
             eprintln!("nova-updater: --apply and --install-dir are required");
             std::process::exit(2);
         }
-        match apply(Path::new(path), Path::new(&install), flags.contains_key("--wait")) {
+        match apply(
+            Path::new(path),
+            Path::new(&install),
+            flags.contains_key("--wait"),
+        ) {
             Ok(version) => {
                 println!("{version}");
                 std::process::exit(0);

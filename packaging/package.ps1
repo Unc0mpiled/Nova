@@ -81,6 +81,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Write-Host "==> Staging binaries and docs"
 Copy-Item (Join-Path $root "target\release\nova.exe") $stage
 Copy-Item (Join-Path $root "target\release\nova-updater.exe") $stage
+& (Join-Path $PSScriptRoot "stage-native-toolchain.ps1") -Destination (Join-Path $stage "native-toolchain")
 if (Test-Path (Join-Path $root "LICENSE")) { Copy-Item (Join-Path $root "LICENSE") $stage }
 if (Test-Path (Join-Path $root "README.md")) { Copy-Item (Join-Path $root "README.md") $stage }
 

@@ -71,7 +71,7 @@ pub fn compile(program: &Program) -> Result<String, String> {
                     name,
                     parameters
                         .iter()
-                        .map(|p| safe(p))
+                        .map(|(p, _)| safe(p))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),

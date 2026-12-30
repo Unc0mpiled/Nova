@@ -1,3 +1,0 @@
-print("hello from static build")
-print("version check ok")
-stop

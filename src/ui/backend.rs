@@ -374,6 +374,7 @@ mod platform {
             _: bool,
             _: bool,
             _: bool,
+            _: bool,
             _: JsonValue,
         ) -> Result<(), String> {
             Err("Nova's desktop UI backend currently supports Windows only.".into())

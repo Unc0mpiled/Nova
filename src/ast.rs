@@ -49,15 +49,23 @@ pub enum Statement {
         body: Vec<Statement>,
     },
 
+    ForIn {
+        variable: String,
+        iterable: Expression,
+        body: Vec<Statement>,
+    },
+
     Function {
         name: String,
-        parameters: Vec<String>,
+        parameters: Vec<(String, Option<Expression>)>,
         body: Vec<Statement>,
     },
 
     Return(Option<Vec<Expression>>),
 
     Break,
+
+    Continue,
 
     Import {
         module: String,
@@ -104,7 +112,7 @@ pub enum Statement {
 #[derive(Debug, Clone)]
 pub struct ClassMethod {
     pub name: String,
-    pub parameters: Vec<String>,
+    pub parameters: Vec<(String, Option<Expression>)>,
     pub body: Vec<Statement>,
 }
 

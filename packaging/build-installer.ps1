@@ -83,6 +83,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $root "target\release\nova.exe") $stage
 Copy-Item (Join-Path $root "target\release\nova-updater.exe") $stage
+& (Join-Path $PSScriptRoot "stage-native-toolchain.ps1") -Destination (Join-Path $stage "native-toolchain")
 Copy-Item (Join-Path $root "LICENSE") $stage
 foreach ($required in @("nova.exe", "nova-updater.exe", "LICENSE")) {
     if (-not (Test-Path (Join-Path $stage $required))) {
@@ -98,7 +99,7 @@ if (-not (Test-Path (Join-Path $stage "README.md"))) {
 $workOut = Join-Path $env:TEMP "nova_build_out"
 if (Test-Path $workOut) { Remove-Item -Recurse -Force $workOut }
 New-Item -ItemType Directory -Force -Path $workOut | Out-Null
-Write-Host "==> Compiling installer -> $workOut\Nova-Setup-x64.exe"
+Write-Host "==> Compiling installer -> $workOut\Nova-Setup.exe"
 & $Iscc "/DMyAppVersion=$Version" "/DSourceDir=$stage" "/O$workOut" (Join-Path $root "installer\Nova.iss") | Out-String | Write-Host
 if ($LASTEXITCODE -ne 0) { throw "iscc compilation failed" }
 
@@ -109,8 +110,8 @@ if ([IO.Path]::IsPathRooted($OutputDir)) {
     $outDir = Join-Path $root $OutputDir
 }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-$installer = Join-Path $outDir "Nova-Setup-x64.exe"
-Copy-Item (Join-Path $workOut "Nova-Setup-x64.exe") $installer -Force
+$installer = Join-Path $outDir "Nova-Setup.exe"
+Copy-Item (Join-Path $workOut "Nova-Setup.exe") $installer -Force
 
 $size = (Get-Item $installer).Length
 if ($size -lt 1024 * 1024) {

@@ -1399,6 +1399,10 @@ fn value_to_json(value: &Value) -> Result<JsonValue, String> {
         Value::ClassReference(_) | Value::Instance { .. } | Value::BoundMethod { .. } => {
             Err("Class and instance values cannot cross the UI bridge.".into())
         }
+        Value::ListIterator { .. }
+        | Value::DictIterator { .. }
+        | Value::StringIterator { .. }
+        | Value::RangeIterator { .. } => Err("Iterator values cannot cross the UI bridge.".into()),
     }
 }
 

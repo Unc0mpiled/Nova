@@ -1,31 +1,37 @@
 # Nova
 
 Nova is a dynamically typed, indentation-based programming language implemented
-in Rust. Its primary execution path compiles source into bytecode and runs it in
-Nova's virtual machine. Nova keeps its own syntax and loop design; it is not a
+in Rust. Its primary execution path lowers Nova source to native machine code
+using LLVM through the bundled Rust compiler. Nova keeps its own syntax and loop design; it is not a
 Python implementation.
 
 ## Project status
 
 Nova is an early development project, not yet a stable release. Cargo currently
 labels the package `0.1.0`; the language specification's `0.2` label is a design
-document revision, not a released package version. The compiler, VM, built-in
-libraries, source-file imports, and Windows UI path are implemented and covered
-by automated tests. Native extensions and packaged installers are not
+document revision, not a released package version. The native backend supports
+the core language and a subset of built-in modules. The bytecode VM remains an
+opt-in regression reference. See [native compiler status](docs/native-compiler.md)
+for supported features and limitations. Windows installer and update packaging scripts are present,
+but the checked-in `dist/` artifacts can be stale and official updates require
+release signing and endpoint configuration. Native extensions are not
 implemented.
 
 ## Build and run
 
-Building from source requires Rust and Cargo 1.85 or newer.
+Building from source requires Rust and Cargo 1.88 or newer. Installed Windows
+releases include the native compilation toolchain.
 
 ```text
 cargo build
-cargo run -- examples/hello.nova
-cargo test
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo run -- build examples/hello.nova --release
+cargo run -- run examples/hello.nova
+cargo test --features legacy-vm --test native_backend
 ```
 
+Use `nova build examples/hello.nova -o hello.exe` to produce `hello.exe` on
+Windows, then run `./hello.exe`. Use `nova run examples/hello.nova` to
+compile and execute immediately.
 The CLI accepts a source file path directly, including paths with spaces. Each
 program must end with exactly one top-level `stop` statement.
 
@@ -35,9 +41,10 @@ program must end with exactly one top-level `stop` statement.
   values.
 - Arithmetic, comparisons, short-circuit `and` / `or`, and `not`.
 - `if` / `elif` / `else`, Nova's `loop` and `loop.repeat` forms, delays, loop
-  limits, and `break`.
-- Top-level functions, local scopes, recursion, zero/one/multiple returns, and
-  multiple-value unpacking.
+  limits, `break`, and `continue`.
+- `for item in iterable` for lists, dictionaries (keys), and strings.
+- Top-level functions, local scopes, recursion, default parameters,
+  zero/one/multiple returns, and multiple-value unpacking.
 - **Classes and objects**: class declarations, instantiation, `init`
   constructors, instance attributes and methods, automatic method binding,
   `self` behavior, class attributes, attribute assignment and mutation, and
@@ -46,7 +53,9 @@ program must end with exactly one top-level `stop` statement.
 - `int()`, `float()`, `str()`, and `bool()` conversions.
 - Built-in `Math`, `Time`, `String`, and `Collections` modules imported with
   Nova's `get` syntax.
-- A built-in `UI` module for experimental Windows desktop applications.
+- The legacy VM also supports an experimental Windows `UI` module. Native
+  builds currently support `Math`, `Time`, `String`, `Collections`,
+  `Files`, `Directories`, `Paths`, and `System`.
 - Source modules with nested paths, selective imports, aliases, caching, and
   circular-import diagnostics.
 
@@ -66,14 +75,18 @@ Reading a missing dictionary key is an error; assigning a missing key creates
 it. Functions do not capture global variables or module bindings; import a
 module inside a function when it is used there.
 
-## Development and future distribution
+## Development and distribution
 
-Run `cargo test` for lexer, parser, compiler, VM, standard-library, UI model,
-and integration coverage. GitHub Actions runs formatting, tests, Clippy, and
+Run `cargo test --features legacy-vm --test native_backend` for native
+comparisons with the legacy VM. Legacy regression targets are opt-in.
+GitHub Actions runs formatting, tests, Clippy, and
 builds on Windows and Linux.
 
-Nova does not yet provide an end-user installer or add itself to `PATH`.
-Creating release packages, configuring `PATH`, detecting or installing
-WebView2, and providing update/uninstall flows remain distribution work.
-Rust hosts can register module values through the VM API; source `.nova`
-modules and native extensions are future work.
+The Windows installer can be built with `packaging/build-installer.ps1` and
+Inno Setup 6. `packaging/package.ps1` creates update packages and manifests;
+stable packages require a real package URL and Ed25519 signing key. The
+installer and updater scripts are available, but a release is not ready until
+the generated artifacts are verified and signing and update endpoint settings
+are configured. See [the release guide](docs/releasing.md). Rust hosts can
+register module values through the VM API; native extensions remain future
+work.

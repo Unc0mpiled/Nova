@@ -269,11 +269,13 @@ fn every_non_ui_example_compiles_and_runs_with_expected_output() {
             "built_in_libraries",
             "9 5 4 NOVA math | time | string 3 true",
         ),
+        ("classes", "Alex\n75"),
         ("collections", "[1, 7, 3] {enabled: true}"),
         ("conditions", "Passed"),
         ("hello", "Hello from Nova!"),
         ("imports", "25 9 nested Nova module"),
         ("memory", "12345 16 16"),
+        ("point_module", "7"),
         ("variables", "fifteen true"),
     ];
     assert_eq!(
@@ -290,7 +292,8 @@ fn every_non_ui_example_compiles_and_runs_with_expected_output() {
             .find(|(example, _)| *example == name)
             .unwrap_or_else(|| panic!("no expected output recorded for {name}"))
             .1;
-        assert_eq!(output, vec![expected_output], "{}", path.display());
+        let output_joined = output.join("\n");
+        assert_eq!(output_joined, expected_output, "{}", path.display());
     }
 }
 

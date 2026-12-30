@@ -69,6 +69,11 @@ pub enum Instruction {
     LoopCheck(usize),
     LoopEnd(usize),
     Break(usize),
+    Continue(usize),
+
+    ForInStart,
+    ForInIter(usize),
+    ForInEnd(usize),
 
     // ========================================================
     // FUNCTIONS
@@ -122,6 +127,7 @@ pub enum Instruction {
     Pop,
     Duplicate,
     Swap,
+    HasLocal(String),
 
     // ========================================================
     // BUILT-IN OPERATIONS

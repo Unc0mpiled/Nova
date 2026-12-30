@@ -5,7 +5,9 @@ use nova::value::Value;
 use nova::vm::Vm;
 
 fn run_source(source: &str) -> Vm {
-    let tokens = Lexer::new(source).tokenize().expect("source should tokenize");
+    let tokens = Lexer::new(source)
+        .tokenize()
+        .expect("source should tokenize");
     let program = Parser::new(tokens).parse().expect("source should parse");
     let chunk = compiler::compile(&program).expect("source should compile");
     let mut vm = Vm::new(chunk);
@@ -14,7 +16,9 @@ fn run_source(source: &str) -> Vm {
 }
 
 fn run_source_expect_error(source: &str) -> String {
-    let tokens = Lexer::new(source).tokenize().expect("source should tokenize");
+    let tokens = Lexer::new(source)
+        .tokenize()
+        .expect("source should tokenize");
     let program = Parser::new(tokens).parse().expect("source should parse");
     let chunk = compiler::compile(&program).expect("source should compile");
     let mut vm = Vm::new(chunk);
@@ -251,7 +255,10 @@ stop"#;
         Some(&Value::ClassReference("Player".to_string()))
     );
     let attributes = instance_attributes(&vm, "p1");
-    assert_eq!(find_attribute(&attributes, "name"), Value::String("Alex".to_string()));
+    assert_eq!(
+        find_attribute(&attributes, "name"),
+        Value::String("Alex".to_string())
+    );
 }
 
 #[test]

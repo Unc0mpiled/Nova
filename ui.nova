@@ -1,0 +1,39 @@
+get UI
+
+bg = "#14161a"
+panel = "#1c1f26"
+accent = "#4c8dff"
+text = "#d6dae2"
+muted = "#8b93a1"
+radius = 6
+
+function on_close():
+    print("Window closed")
+
+function noop():
+    get UI
+    UI.text(1, "")
+
+window = UI.window("Splice", 1100, 700, {
+    "theme": "dark",
+    "background": bg,
+    "min_width": 900,
+    "min_height": 560,
+    "on_close": "on_close"
+})
+
+root = UI.column(window, {"gap": 0, "padding": 0})
+
+header = UI.row(root, {"height": 32, "padding": 12, "align": "center", "background": panel})
+title = UI.text(header, "Splice", {"font_size": 14, "font_weight": "bold", "color": text})
+
+body = UI.row(root, {"gap": 0, "height": 0})
+
+side = UI.column(body, {"width": 180, "gap": 4, "padding": 8, "background": panel})
+main = UI.column(body, {"gap": 8, "padding": 12, "height": 0})
+
+content = UI.container(main, {"height": 0, "background": bg, "padding": 0})
+console = UI.container(main, {"height": 120, "background": panel, "border_radius": radius, "padding": 8})
+
+UI.show(window)
+stop
