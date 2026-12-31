@@ -1,24 +1,20 @@
 use std::fs;
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::value::{NativeFunction, Value};
 
-static RNG_STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-
 pub fn call(module: &str, name: &str, args: &[Value]) -> Result<Value, String> {
     match module {
-        "Random" => random(name, args),
-        "Crypto" => crypto(name, args),
-        "CSV" => csv(name, args),
-        "Logging" => logging(name, args),
-        "DateTime" => datetime(name, args),
+        "Random" => crate::portable_ext::random(name, args),
+        "Crypto" => crate::portable_ext::crypto(name, args),
+        "CSV" => crate::portable_ext::csv(name, args),
+        "Logging" => crate::portable_ext::logging(name, args),
+        "DateTime" => crate::portable_ext::datetime(name, args),
         "Process" | "Program" => process_api(module, name, args),
         "HTTP" => http(name, args),
-        "Network" => network(name, args),
+        "Network" => crate::portable_ext::network(name, args),
         _ => Err(format!("Unknown standard library module '{}'.", module)),
     }
 }
@@ -55,75 +51,6 @@ fn int(label: &str, v: &Value) -> Result<i64, String> {
             label,
             v.type_name()
         ))
-    }
-}
-fn next_random() -> u64 {
-    let mut old = RNG_STATE.load(Ordering::Relaxed);
-    loop {
-        if old == 0 {
-            old = 0x9e37_79b9_7f4a_7c15;
-        }
-        let mut next = old;
-        next ^= next << 13;
-        next ^= next >> 7;
-        next ^= next << 17;
-        match RNG_STATE.compare_exchange_weak(old, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return next,
-            Err(actual) => old = actual,
-        }
-    }
-}
-fn random(name: &str, a: &[Value]) -> Result<Value, String> {
-    match name {
-        "seed" => {
-            arity("Random.seed", a, 1)?;
-            RNG_STATE.store(int("Random.seed", &a[0])? as u64, Ordering::Relaxed);
-            Ok(Value::None)
-        }
-        "integer" => {
-            arity("Random.integer", a, 2)?;
-            let lo = int("Random.integer", &a[0])?;
-            let hi = int("Random.integer", &a[1])?;
-            if lo > hi {
-                return Err("Random.integer minimum must not exceed maximum.".into());
-            }
-            let span = (hi as i128 - lo as i128 + 1) as u128;
-            Ok(Value::Int(
-                (lo as i128 + (next_random() as u128 % span) as i128) as i64,
-            ))
-        }
-        "float" => {
-            arity("Random.float", a, 0)?;
-            Ok(Value::Float(
-                (next_random() >> 11) as f64 / ((1u64 << 53) as f64),
-            ))
-        }
-        "boolean" => {
-            arity("Random.boolean", a, 0)?;
-            Ok(Value::Bool(next_random() & 1 == 1))
-        }
-        "choice" => {
-            arity("Random.choice", a, 1)?;
-            let Value::List(xs) = &a[0] else {
-                return Err("Random.choice expects a List.".into());
-            };
-            if xs.is_empty() {
-                return Err("Random.choice cannot select from an empty List.".into());
-            }
-            Ok(xs[(next_random() as usize) % xs.len()].clone())
-        }
-        "shuffle" => {
-            arity("Random.shuffle", a, 1)?;
-            let Value::List(xs) = &a[0] else {
-                return Err("Random.shuffle expects a List.".into());
-            };
-            let mut xs = xs.clone();
-            for i in (1..xs.len()).rev() {
-                xs.swap(i, (next_random() as usize) % (i + 1));
-            }
-            Ok(Value::List(xs))
-        }
-        _ => Err(format!("Random has no function '{}'.", name)),
     }
 }
 
@@ -209,140 +136,6 @@ fn secure_random(out: &mut [u8]) -> Result<(), String> {
 #[cfg(not(any(unix, windows)))]
 fn secure_random(_: &mut [u8]) -> Result<(), String> {
     Err("Secure random bytes are unsupported on this operating system.".into())
-}
-
-fn csv(name: &str, a: &[Value]) -> Result<Value, String> {
-    match name {
-        "parse" | "read" => {
-            let text = if name == "parse" {
-                arity("CSV.parse", a, 1)?;
-                string("CSV.parse", &a[0])?.to_owned()
-            } else {
-                arity("CSV.read", a, 1)?;
-                let p = string("CSV.read", &a[0])?;
-                fs::read_to_string(p).map_err(|e| format!("Cannot read CSV '{}': {}", p, e))?
-            };
-            Ok(Value::List(
-                parse_csv(&text)?
-                    .into_iter()
-                    .map(|r| Value::List(r.into_iter().map(Value::String).collect()))
-                    .collect(),
-            ))
-        }
-        "stringify" | "write" => {
-            let (rows, path) = if name == "stringify" {
-                arity("CSV.stringify", a, 1)?;
-                (&a[0], None)
-            } else {
-                arity("CSV.write", a, 2)?;
-                (&a[1], Some(string("CSV.write", &a[0])?))
-            };
-            let Value::List(rows) = rows else {
-                return Err("CSV expects a List of rows.".into());
-            };
-            let mut out = String::new();
-            for (ri, row) in rows.iter().enumerate() {
-                let Value::List(cells) = row else {
-                    return Err(format!("CSV row {} is not a List.", ri));
-                };
-                for (ci, cell) in cells.iter().enumerate() {
-                    if ci > 0 {
-                        out.push(',')
-                    }
-                    let s = cell.to_string_value();
-                    if s.contains([',', '"', '\n', '\r']) {
-                        out.push('"');
-                        for c in s.chars() {
-                            if c == '"' {
-                                out.push('"')
-                            }
-                            out.push(c)
-                        }
-                        out.push('"')
-                    } else {
-                        out.push_str(&s)
-                    }
-                }
-                out.push_str("\r\n")
-            }
-            if let Some(p) = path {
-                fs::write(p, &out).map_err(|e| format!("Cannot write CSV '{}': {}", p, e))?;
-                Ok(Value::None)
-            } else {
-                Ok(Value::String(out))
-            }
-        }
-        _ => Err(format!("CSV has no function '{}'.", name)),
-    }
-}
-fn parse_csv(s: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut rows = Vec::new();
-    let (mut row, mut field, mut chars, mut quoted, mut after_quote) = (
-        Vec::new(),
-        String::new(),
-        s.chars().peekable(),
-        false,
-        false,
-    );
-    while let Some(c) = chars.next() {
-        if quoted {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"')
-                } else {
-                    quoted = false;
-                    after_quote = true
-                }
-            } else {
-                field.push(c)
-            }
-            continue;
-        }
-        if after_quote && !matches!(c, ',' | '\r' | '\n') {
-            return Err("Invalid CSV: unexpected character after closing quote.".into());
-        }
-        match c {
-            '"' if field.is_empty() => quoted = true,
-            ',' => {
-                row.push(std::mem::take(&mut field));
-                after_quote = false
-            }
-            '\n' | '\r' => {
-                if c == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                row.push(std::mem::take(&mut field));
-                rows.push(std::mem::take(&mut row));
-                after_quote = false
-            }
-            _ => field.push(c),
-        }
-    }
-    if quoted {
-        return Err("Invalid CSV: unterminated quoted field.".into());
-    }
-    if !field.is_empty() || !row.is_empty() || s.is_empty() || !s.ends_with(['\n', '\r']) {
-        row.push(field);
-        rows.push(row)
-    }
-    Ok(rows)
-}
-
-fn logging(name: &str, a: &[Value]) -> Result<Value, String> {
-    arity(&format!("Logging.{}", name), a, 1)?;
-    let msg = a[0].to_string_value();
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    match name {
-        "info" => println!("[{}] INFO {}", stamp, msg),
-        "warning" => eprintln!("[{}] WARNING {}", stamp, msg),
-        "error" => eprintln!("[{}] ERROR {}", stamp, msg),
-        _ => return Err(format!("Logging has no function '{}'.", name)),
-    }
-    Ok(Value::None)
 }
 
 const HTTP_RESPONSE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -502,157 +295,6 @@ fn http(name: &str, a: &[Value]) -> Result<Value, String> {
         (Value::from("url"), Value::String(final_url)),
     ]))
 }
-fn network(name: &str, a: &[Value]) -> Result<Value, String> {
-    match name {
-        "resolve" => {
-            arity("Network.resolve", a, 1)?;
-            let host = string("Network.resolve", &a[0])?;
-            let addresses = std::net::ToSocketAddrs::to_socket_addrs(&(host, 0))
-                .map_err(|e| format!("Cannot resolve host '{}': {}", host, e))?;
-            let mut values = Vec::new();
-            for addr in addresses {
-                let s = addr.ip().to_string();
-                if !values.iter().any(|v| v == &Value::String(s.clone())) {
-                    values.push(Value::String(s));
-                }
-            }
-            Ok(Value::List(values))
-        }
-        _ => Err(format!("Network has no function '{}'.", name)),
-    }
-}
-
-fn datetime(name: &str, a: &[Value]) -> Result<Value, String> {
-    match name {
-        "now" => {
-            arity("DateTime.now", a, 0)?;
-            let s = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| format!("System clock error: {}", e))?
-                .as_secs();
-            Ok(Value::Int(
-                i64::try_from(s).map_err(|_| "Timestamp exceeds Nova Int range.")?,
-            ))
-        }
-        "today" => {
-            arity("DateTime.today", a, 0)?;
-            let s = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| format!("System clock error: {}", e))?
-                .as_secs() as i64;
-            Ok(Value::String(format_date(s, "%Y-%m-%d")))
-        }
-        "parse" => {
-            arity("DateTime.parse", a, 1)?;
-            let text = string("DateTime.parse", &a[0])?;
-            parse_iso(text).map(Value::Int)
-        }
-        "format" => {
-            arity("DateTime.format", a, 2)?;
-            let stamp = int("DateTime.format", &a[0])?;
-            let fmt = string("DateTime.format", &a[1])?;
-            Ok(Value::String(format_date(stamp, fmt)))
-        }
-        _ => Err(format!("DateTime has no function '{}'.", name)),
-    }
-}
-fn format_date(timestamp: i64, fmt: &str) -> String {
-    let days = timestamp.div_euclid(86400);
-    let secs = timestamp.rem_euclid(86400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs / 3600;
-    let minute = (secs % 3600) / 60;
-    let second = secs % 60;
-    fmt.replace("%Y", &format!("{:04}", year))
-        .replace("%m", &format!("{:02}", month))
-        .replace("%d", &format!("{:02}", day))
-        .replace("%H", &format!("{:02}", hour))
-        .replace("%M", &format!("{:02}", minute))
-        .replace("%S", &format!("{:02}", second))
-}
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    if m <= 2 {
-        y += 1
-    }
-    (y, m, d)
-}
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = (if y >= 0 { y } else { y - 399 }) / 400;
-    let yoe = y - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-fn parse_iso(text: &str) -> Result<i64, String> {
-    let clean = text.strip_suffix('Z').unwrap_or(text);
-    let (date, time) = clean.split_once('T').unwrap_or((clean, "00:00:00"));
-    let mut d = date.split('-');
-    let year = d.next().and_then(|x| x.parse::<i64>().ok());
-    let month = d.next().and_then(|x| x.parse::<i64>().ok());
-    let day = d.next().and_then(|x| x.parse::<i64>().ok());
-    if d.next().is_some() {
-        return Err(
-            "DateTime.parse expects ISO date/time like YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ.".into(),
-        );
-    }
-    let (Some(y), Some(m), Some(day)) = (year, month, day) else {
-        return Err(
-            "DateTime.parse expects ISO date/time like YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ.".into(),
-        );
-    };
-    if !(1..=12).contains(&m) || day < 1 || day > days_in_month(y, m) {
-        return Err("DateTime.parse received an invalid calendar date.".into());
-    }
-    let mut t = time.split(':');
-    let h = t
-        .next()
-        .and_then(|x| x.parse::<i64>().ok())
-        .ok_or("Invalid ISO time.")?;
-    let min = t
-        .next()
-        .and_then(|x| x.parse::<i64>().ok())
-        .ok_or("Invalid ISO time.")?;
-    let sec = t
-        .next()
-        .and_then(|x| x.parse::<i64>().ok())
-        .ok_or("Invalid ISO time.")?;
-    if t.next().is_some()
-        || !(0..24).contains(&h)
-        || !(0..60).contains(&min)
-        || !(0..60).contains(&sec)
-    {
-        return Err("DateTime.parse received an invalid UTC time.".into());
-    }
-    days_from_civil(y, m, day)
-        .checked_mul(86400)
-        .and_then(|n| n.checked_add(h * 3600 + min * 60 + sec))
-        .ok_or_else(|| "DateTime timestamp is outside Nova Int range.".into())
-}
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 31,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Process.open / close / memory_info / inject_dll (Windows).
 //
@@ -947,7 +589,7 @@ fn process_api(module: &str, name: &str, a: &[Value]) -> Result<Value, String> {
                     "suspend" => "suspend",
                     _ => "resume",
                 };
-                crate::stdlib_windows::call("Windows.Process", function, a)
+                crate::stdlib::windows::call("Windows.Process", function, a)
             }
             #[cfg(not(windows))]
             {
@@ -960,7 +602,7 @@ fn process_api(module: &str, name: &str, a: &[Value]) -> Result<Value, String> {
             {
                 // Delegate to the full Windows injector so architecture checks,
                 // options, and error reporting match Windows.Inject.dll exactly.
-                crate::stdlib_windows::call("Windows.Process", "inject_dll", a)
+                crate::stdlib::windows::call("Windows.Process", "inject_dll", a)
             }
             #[cfg(not(windows))]
             {

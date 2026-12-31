@@ -84,9 +84,9 @@ mod tests {
 
     #[test]
     fn version_parts() {
-        // Cargo.toml version is 0.1.1 (no NOVA_VERSION override in tests).
+        // Cargo.toml version is 0.1.3 (no NOVA_VERSION override in tests).
         let (maj, min, pat) = parts();
-        assert_eq!((maj, min, pat), (0, 1, 1));
+        assert_eq!((maj, min, pat), (0, 1, 3));
     }
 
     #[test]

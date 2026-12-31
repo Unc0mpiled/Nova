@@ -77,21 +77,19 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
     match name {
         "attach" => {
             arity(name, a, 1)?;
-            super::stdlib_process_memory::attach(&a[0])
+            super::process_memory::attach(&a[0])
         }
         "detach" => {
             arity(name, a, 1)?;
-            super::stdlib_process_memory::detach(&a[0])
+            super::process_memory::detach(&a[0])
         }
         "is_attached" => {
             arity(name, a, 1)?;
-            Ok(Value::Bool(super::stdlib_process_memory::is_attached(
-                &a[0],
-            )?))
+            Ok(Value::Bool(super::process_memory::is_attached(&a[0])?))
         }
         "process_info" => {
             arity(name, a, 1)?;
-            super::stdlib_process_memory::process_info(&a[0])
+            super::process_memory::process_info(&a[0])
         }
         "get_regions" => {
             if !(1..=2).contains(&a.len()) {
@@ -100,14 +98,14 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
                         .into(),
                 );
             }
-            super::stdlib_process_memory::get_regions(&a[0], a.get(1))
+            super::process_memory::get_regions(&a[0], a.get(1))
         }
         "read" => {
             arity(name, a, 3)?;
             let address = integer(name, &a[1])?;
             let length = usize::try_from(integer(name, &a[2])?)
                 .map_err(|_| "Memory.read length must be nonnegative.")?;
-            let bytes = super::stdlib_process_memory::read_bytes(&a[0], address, length)?;
+            let bytes = super::process_memory::read_bytes(&a[0], address, length)?;
             Ok(Value::List(
                 bytes
                     .into_iter()
@@ -119,7 +117,7 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
             arity(name, a, 3)?;
             let address = integer(name, &a[1])?;
             let bytes = byte_list(name, &a[2])?;
-            super::stdlib_process_memory::write_bytes(&a[0], address, &bytes)?;
+            super::process_memory::write_bytes(&a[0], address, &bytes)?;
             Ok(Value::None)
         }
         "allocate" => {
@@ -200,9 +198,7 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
         "is_valid" => {
             arity(name, a, 1)?;
             if matches!(a[0], Value::ProcessHandle(_)) {
-                return Ok(Value::Bool(super::stdlib_process_memory::is_attached(
-                    &a[0],
-                )?));
+                return Ok(Value::Bool(super::process_memory::is_attached(&a[0])?));
             }
             let id = handle(name, &a[0])?;
             Ok(Value::Bool(
@@ -302,7 +298,7 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
         "get_info" => {
             arity(name, a, 1)?;
             if matches!(a[0], Value::ProcessHandle(_)) {
-                return super::stdlib_process_memory::process_info(&a[0]);
+                return super::process_memory::process_info(&a[0]);
             }
             let id = handle(name, &a[0])?;
             let s = state()
@@ -345,7 +341,7 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
                 .map_err(|_| "Memory length must be nonnegative.")?;
             if matches!(a[0], Value::ProcessHandle(_)) {
                 let address = integer(name, &a[1])?;
-                let bytes = super::stdlib_process_memory::read_bytes(&a[0], address, n)?;
+                let bytes = super::process_memory::read_bytes(&a[0], address, n)?;
                 return Ok(Value::List(
                     bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
                 ));
@@ -364,7 +360,7 @@ pub fn call(name: &str, a: &[Value]) -> Result<Value, String> {
             let bytes = byte_list(name, &a[2])?;
             if matches!(a[0], Value::ProcessHandle(_)) {
                 let address = integer(name, &a[1])?;
-                super::stdlib_process_memory::write_bytes(&a[0], address, &bytes)?;
+                super::process_memory::write_bytes(&a[0], address, &bytes)?;
                 return Ok(Value::None);
             }
             let (id, o) = bounds(name, a, 1, bytes.len())?;
@@ -435,7 +431,7 @@ fn typed_read(name: &str, a: &[Value]) -> Result<Value, String> {
     let n = width(t)?;
     let bytes = if matches!(a[0], Value::ProcessHandle(_)) {
         let address = integer(name, &a[1])?;
-        super::stdlib_process_memory::read_bytes(&a[0], address, n)?
+        super::process_memory::read_bytes(&a[0], address, n)?
     } else {
         let (id, offset) = bounds(name, a, 1, n)?;
         let s = state().lock().unwrap();
@@ -503,7 +499,7 @@ fn typed_write(name: &str, a: &[Value]) -> Result<Value, String> {
     };
     if matches!(a[0], Value::ProcessHandle(_)) {
         let address = integer(name, &a[1])?;
-        super::stdlib_process_memory::write_bytes(&a[0], address, &raw)?;
+        super::process_memory::write_bytes(&a[0], address, &raw)?;
         return Ok(Value::None);
     }
     let (id, o) = bounds(name, a, 1, n)?;

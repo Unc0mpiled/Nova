@@ -144,3 +144,32 @@ Changed files are `Cargo.toml`, `README.md`, `.github/workflows/ci.yml`,
 `installer/Nova.iss`, `packaging/build-installer.ps1`,
 `packaging/package.ps1`, `src/lib.rs`, `src/main.rs`, `src/parser.rs`,
 `src/runtime.rs`, `src/stdlib.rs`, `src/stdlib_ext.rs` and `src/ui/backend.rs`.
+
+## Adding a Native Standard-Library Module
+
+Native standard-library support is not a single registration point. A module is
+only reachable through the generated native program when all of these paths are
+updated:
+
+1. Implement the shared behaviour in `src/portable.rs` or
+   `src/portable_ext.rs`. Code embedded in generated native programs must not
+   depend on external crates such as `serde_json`; use the standard library or
+   a small self-contained implementation.
+2. Update `src/stdlib/mod.rs` so the legacy VM dispatch calls the same shared
+   implementation. Avoid maintaining separate VM and native logic.
+3. Add the module to the runtime dispatch in `src/native/support.rs`:
+   - the `invoke` match arm for `Value::NativeFunction`, and
+   - the `builtin_module` allowlist used by `rt::module` and `rt::member`.
+4. Add the module to the lowering allowlists in `src/native/lower.rs`:
+   - imported module validation,
+   - dotted module-call validation, and
+   - the `builtin_members` generation loop.
+5. Add native-versus-VM parity tests. `tests/json_parity.rs` is the reference
+   pattern: build and run the same Nova source through the native compiler,
+   compare stdout byte-for-byte, and compare against the legacy VM when the
+   `legacy-vm` feature is enabled.
+
+Skipping the lowering entries can fail at compile time with "not available in
+native builds"; skipping `builtin_module` can fail at runtime with
+"ImportError: module ... not found", even though the runtime dispatch arm
+already exists.

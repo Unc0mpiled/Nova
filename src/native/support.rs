@@ -215,7 +215,7 @@ pub fn bind(env: &Env, name: &str, value: Value) {
 pub fn builtin_module(name: &str) -> bool {
     matches!(
         name,
-        "Math" | "Time" | "String" | "Collections" | "Files" | "Directories" | "Paths" | "System" | "UI"
+        "Math" | "Time" | "String" | "Collections" | "Files" | "Directories" | "Paths" | "System" | "JSON" | "Random" | "Logging" | "CSV" | "DateTime" | "Network" | "Crypto" | "HTTP" | "Process" | "Program" | "UI"
     )
 }
 pub fn module(ns: &str, path: &str) -> R<Value> {
@@ -360,10 +360,22 @@ pub fn invoke(callee: Value, args: Vec<Value>) -> R<Value> {
                 "Directories" => crate::portable_ext::directories(&f.name, &args),
                 "Paths" => crate::portable_ext::paths(&f.name, &args),
                 "System" => crate::portable_ext::system(&f.name, &args),
+                "JSON" => crate::portable_ext::json(&f.name, &args),
+                "Random" => crate::portable_ext::random(&f.name, &args),
+                "Logging" => crate::portable_ext::logging(&f.name, &args),
+                "CSV" => crate::portable_ext::csv(&f.name, &args),
+                "Crypto" => crate::portable_ext::crypto(&f.name, &args),
+                "HTTP" => crate::portable_ext::http(&f.name, &args),
+                "DateTime" => crate::portable_ext::datetime(&f.name, &args),
+                "Network" => crate::portable_ext::network(&f.name, &args),
+                "Process" => crate::portable_ext::process_api(&f.module, &f.name, &args),
+                "Program" => crate::portable_ext::process_api(&f.module, &f.name, &args),
+
                 _ => Err(format!(
                     "Native module '{}' is unavailable in native builds.",
                     f.module
                 )),
+
             };
             Ok(result?)
         }
@@ -517,3 +529,6 @@ pub fn lambda(id: usize, params: Vec<String>, env: &Env) -> Value {
         captured: env.capture(),
     }
 }
+
+
+

@@ -8,8 +8,6 @@ pub mod parser;
 pub mod roblox;
 pub mod runtime;
 pub mod stdlib;
-#[cfg(windows)]
-mod stdlib_windows;
 pub mod tokens;
 #[cfg(feature = "legacy-vm")]
 pub mod ui;

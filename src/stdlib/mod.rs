@@ -3,22 +3,14 @@ use std::collections::HashMap;
 
 use crate::value::{NativeFunction, Value};
 
-#[path = "stdlib_automation.rs"]
-mod stdlib_automation;
-#[path = "stdlib_draw.rs"]
-mod stdlib_draw;
-#[path = "stdlib_memory.rs"]
-mod stdlib_memory;
-
-#[path = "stdlib_process_memory.rs"]
-mod stdlib_process_memory;
-
-#[path = "stdlib_ext.rs"]
-mod stdlib_ext;
-#[path = "stdlib_extra.rs"]
-mod stdlib_extra;
-#[path = "stdlib_media.rs"]
-mod stdlib_media;
+mod automation;
+mod draw;
+mod ext;
+mod extra;
+mod media;
+mod memory;
+mod process_memory;
+mod windows;
 
 /// Returns true if `path` names a builtin module, including nested ones such
 /// as `"Windows.Process"`. Used to decide whether a dotted call is a module
@@ -618,13 +610,13 @@ pub fn call(function: &NativeFunction, arguments: &[Value]) -> Result<Value, Str
     match function.module.as_str() {
         "Math" => call_math(&function.name, arguments),
         "Time" => call_time(&function.name, arguments),
-        "Memory" => stdlib_memory::call(&function.name, arguments),
-        "Automation" => stdlib_automation::call(&function.name, arguments),
-        "Draw" => stdlib_draw::call(&function.name, arguments),
+        "Memory" => memory::call(&function.name, arguments),
+        "Automation" => automation::call(&function.name, arguments),
+        "Draw" => draw::call(&function.name, arguments),
         module if module.starts_with("Windows.") => {
             #[cfg(windows)]
             {
-                crate::stdlib_windows::call(&function.module, &function.name, arguments)
+                windows::call(&function.module, &function.name, arguments)
             }
             #[cfg(not(windows))]
             {
@@ -636,13 +628,13 @@ pub fn call(function: &NativeFunction, arguments: &[Value]) -> Result<Value, Str
         "Collections" => call_collections(&function.name, arguments),
 
         "Files" | "Directories" | "Paths" | "System" | "JSON" => {
-            stdlib_ext::call(&function.module, &function.name, arguments)
+            ext::call(&function.module, &function.name, arguments)
         }
 
         "Random" | "Crypto" | "CSV" | "Logging" | "DateTime" | "Process" | "Program" | "HTTP"
-        | "Network" => stdlib_extra::call(&function.module, &function.name, arguments),
+        | "Network" => extra::call(&function.module, &function.name, arguments),
 
-        "Archive" | "Image" => stdlib_media::call(&function.module, &function.name, arguments),
+        "Archive" | "Image" => media::call(&function.module, &function.name, arguments),
 
         _ => Err(format!(
             "Native module '{}' has no callable implementation.",
@@ -653,7 +645,7 @@ pub fn call(function: &NativeFunction, arguments: &[Value]) -> Result<Value, Str
 
 #[cfg(feature = "legacy-vm")]
 pub(crate) fn shape_markup(name: &str, args: &[Value]) -> Result<String, String> {
-    stdlib_draw::shape_markup(name, args)
+    draw::shape_markup(name, args)
 }
 
 /// Returns the raw handle and metadata for an attached ProcessHandle. Used by
@@ -661,8 +653,8 @@ pub(crate) fn shape_markup(name: &str, args: &[Value]) -> Result<String, String>
 #[cfg(windows)]
 pub(crate) fn process_memory_raw_handle(
     value: &Value,
-) -> Result<stdlib_process_memory::RawProcessHandle, String> {
-    stdlib_process_memory::raw_process(value)
+) -> Result<process_memory::RawProcessHandle, String> {
+    process_memory::raw_process(value)
 }
 
 /// Registers an opened Windows process handle in the shared process registry.
@@ -672,12 +664,12 @@ pub(crate) fn register_windows_process(
     name: String,
     handle: *mut std::ffi::c_void,
 ) -> Result<Value, String> {
-    stdlib_process_memory::register_windows_process(pid, name, handle)
+    process_memory::register_windows_process(pid, name, handle)
 }
 
 /// Detaches/closes a ProcessHandle owned by the shared process registry.
 pub(crate) fn close_process_handle(value: &Value) -> Result<Value, String> {
-    stdlib_process_memory::detach(value)
+    process_memory::detach(value)
 }
 
 #[cfg(test)]

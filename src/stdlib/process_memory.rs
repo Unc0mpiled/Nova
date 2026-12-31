@@ -142,7 +142,7 @@ fn resolve_target(target: &Value) -> Result<(u32, String), String> {
                 .ok()
                 .filter(|pid| *pid != 0)
                 .ok_or("Memory.attach expects a positive process ID.")?;
-            let name = super::stdlib_extra::call("Process", "list", &[])
+            let name = super::extra::call("Process", "list", &[])
                 .ok()
                 .and_then(|value| match value {
                     Value::List(entries) => entries.into_iter().find_map(|entry| {
@@ -163,7 +163,7 @@ fn resolve_target(target: &Value) -> Result<(u32, String), String> {
         }
         Value::String(query) if !query.trim().is_empty() => {
             let wanted = normalize_process_name(query);
-            let processes = super::stdlib_extra::call("Process", "list", &[])?;
+            let processes = super::extra::call("Process", "list", &[])?;
             let Value::List(entries) = processes else {
                 return Err("Process.list returned an unexpected value.".into());
             };

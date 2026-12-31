@@ -141,6 +141,16 @@ impl Lower {
                     | "Directories"
                     | "Paths"
                     | "System"
+                    | "JSON"
+                    | "Random"
+                    | "Logging"
+                    | "CSV"
+                    | "DateTime"
+                    | "Network"
+                    | "Crypto"
+                    | "HTTP"
+                    | "Process"
+                    | "Program"
                     | "UI"
             ) {
                 continue;
@@ -259,6 +269,16 @@ impl Lower {
                                 | "Directories"
                                 | "Paths"
                                 | "System"
+                                | "JSON"
+                                | "Random"
+                                | "Logging"
+                                | "CSV"
+                                | "DateTime"
+                                | "Network"
+                                | "Crypto"
+                                | "HTTP"
+                                | "Process"
+                                | "Program"
                                 | "UI"
                         ) {
                             return Err(format!(
@@ -802,6 +822,16 @@ impl Lower {
             "Directories",
             "Paths",
             "System",
+            "JSON",
+            "Random",
+            "Logging",
+            "CSV",
+            "DateTime",
+            "Network",
+            "Crypto",
+            "HTTP",
+            "Process",
+            "Program",
             "UI",
         ] {
             if let Some(exports) = builtins.get(module) {

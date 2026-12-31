@@ -415,12 +415,14 @@ cryptographically secure**. Use `Crypto.random_bytes` for secret material.
 
 ## Crypto
 
-The `sha2` crate provides `Crypto.sha256(text)`, `Crypto.sha512(text)`, and
-`Crypto.hmac_sha256(key, text)`, which return lowercase hexadecimal strings.
-`Crypto.random_bytes(count)` returns operating-system secure random bytes as
-`List[Int]`; the accepted count is 0 through 1,048,576. Hashes are one-way
-digests, not encryption. Secure random uses the OS CSPRNG (`/dev/urandom` on
-Unix-like systems and BCrypt on Windows).
+`Crypto.sha256(text)`, `Crypto.sha512(text)`, and `Crypto.hmac_sha256(key, text)`
+return lowercase hexadecimal strings. `Crypto.random_bytes(count)` returns
+operating-system secure random bytes as `List[Int]`; the accepted count is 0
+through 1,048,576. Hashes are one-way digests, not encryption. Secure random
+uses the OS CSPRNG (`/dev/urandom` on Unix-like systems and BCrypt on Windows).
+SHA-256 and HMAC-SHA-256 are implemented without external dependencies and work
+in both the native compiler and the legacy VM; SHA-512 uses the OS crypto API
+(Windows BCrypt or the system `sha512sum` utility) in the native backend.
 
 ## CSV
 
@@ -522,6 +524,11 @@ should only make requests their user intends.
 
 `Network.resolve(host)` returns unique IP addresses from the operating system
 resolver. It does not make an HTTP request.
+
+Native compiler support: `HTTP.get` and `HTTP.post` are supported for
+`http://` URLs in the native backend (plain TCP; `https://` requires TLS and
+remains VM-only). `HTTP.download` and `Network.resolve` are supported in both
+backends.
 
 ## Image
 
