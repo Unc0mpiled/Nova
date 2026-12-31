@@ -1,7 +1,6 @@
 # Releasing Nova (Windows x64)
 
-This document covers building, signing, packaging, and shipping Nova releases,
-and how the automatic updater works.
+This document covers building, packaging, and shipping Nova releases, and how the automatic updater works.
 
 ## Prerequisites
 
@@ -9,30 +8,7 @@ and how the automatic updater works.
 - Windows for building the Windows binaries (or cross-compile from another OS;
   the workflows build on `windows-latest`).
 - Inno Setup (`iscc`) only if you want to build the `installer/Nova.iss` packaged
-  installer. The PowerShell installer (`installer/Install-Nova.ps1`) needs no
-  extra tools.
-- For signing: an Ed25519 keypair. Generate one (test/offline):
-  ```powershell
-  # 32-byte seed hex (also usable as the 64-byte seed||pub form via nova-sign)
-  python -c "import os;print(os.urandom(32).hex())"
-  ```
-  Keep the **secret key private**; it is used only in the release pipeline and
-  is never shipped. The corresponding **public key** (32 bytes hex) is baked
-  into released binaries so they can verify manifests.
-
-## One-time key setup
-
-1. Generate a signing keypair. The private (secret) key signs manifests; the
-   public key verifies them.
-2. Store the secret key as a GitHub Actions secret `NOVA_SIGNING_KEY` (hex).
-3. Store the public key as a repository variable `NOVA_UPDATE_PUBKEY` (hex) and
-   the manifest URL as `NOVA_UPDATE_MANIFEST_URL`
-   (e.g. `https://example.com/nova/manifest.json`).
-4. Your release server must accept `PUT` (or the deploy step is adjusted) for
-   `manifest.json` and the versioned zip at the paths derived from the URL.
-
-> Until a real keypair and endpoint are configured, builds ship with placeholders
-> and `nova doctor` reports the update source as NOT configured.
+  installer.
 
 ## Release process (automatic, via tag)
 
@@ -42,19 +18,24 @@ and how the automatic updater works.
    git push origin v0.2.0
    ```
 2. The `Release` workflow (`.github/workflows/release.yml`):
+   - verifies the pushed tag matches the `Cargo.toml` version;
    - runs tests on Ubuntu + Windows;
-- builds release binaries, packages `Nova-<ver>-windows-x64.zip` with contents
-      at the archive root, computes SHA-256, writes `manifest.json`, and signs it
-      with `nova-sign` using `NOVA_SIGNING_KEY`;
+   - builds release binaries (`nova` and `nova-updater`), packages
+     `Nova-<ver>-windows-x64.zip` with contents at the archive root, computes
+     the zip SHA-256, and writes `SHA256SUMS` (the zip entry only);
    - builds the Inno Setup installer `Nova-Setup-x64.exe` (static-CRT binaries,
-     per-user install, options page, optional WebView2, integrated `nova update`,
-     clean uninstall) and uploads it alongside the zip/manifest;
-   - bakes `NOVA_UPDATE_MANIFEST_URL` / `NOVA_UPDATE_PUBKEY` into the binaries
-     via `build.rs` at build time;
-   - creates a GitHub Release and uploads the zip, installer, manifest, and
-     `SHA256SUMS`;
-   - publishes the manifest + package to the update endpoint (re-signing after
-     rewriting `package_url`).
+     per-user install, options page, optional WebView2, integrated `nova --update`,
+     clean uninstall) and uploads it alongside the zip and `SHA256SUMS`;
+   - creates a GitHub Release (stable, not a draft or prerelease) and uploads
+     the zip, `SHA256SUMS`, and installer.
+
+The automatic updater uses the GitHub Releases API for
+https://github.com/Unc0mpiled/Nova (no GitHub account required). It parses the
+latest stable release (drafts and prereleases ignored), finds the
+`*-windows-x64.zip` asset and the `SHA256SUMS` asset, downloads them, verifies
+the zip against the `SHA256SUMS` checksum, extracts the zip, stages it, and
+installs with backup and rollback. The running `nova.exe` is never replaced in
+place; the separate `nova-updater.exe` helper performs the swap.
 
 The `Dev Builds` workflow (`.github/workflows/dev.yml`) builds and uploads
 unsigned debug/release binaries on pushes to `main` and PRs (for testing only —
@@ -63,10 +44,7 @@ do not distribute these as official updates).
 ## Manual packaging
 
 ```powershell
-# Build, zip, sha256, and (optionally) sign a manifest
-$env:NOVA_SIGNING_KEY = "<hex secret>"
-.\packaging\package.ps1 -Version 0.2.0 `
-    -PackageUrl "https://example.com/nova/Nova-0.2.0-windows-x64.zip"
+.\packaging\package.ps1 -Version 0.2.0
 ```
 
 Outputs in `dist/`:
@@ -74,52 +52,31 @@ Outputs in `dist/`:
 - `Nova-<ver>-windows-x64.zip` — `nova.exe`, `nova-updater.exe`, `LICENSE`,
   `README.md` at the archive root (the updater extracts and expects these at
   the root).
-- `Nova-Setup-x64.exe` — the single-file Inno Setup installer (per-user,
-  native registry/PATH/shortcuts, real LICENSE acceptance, optional WebView2,
-  integrated `nova update`, clean uninstall). This is the file users download.
-- `manifest.json` — signed release manifest (unsigned if no key is set).
-- `SHA256SUMS` — SHA-256 of the zip, installer, and manifest.
+- `SHA256SUMS` — SHA-256 of the zip.
 
-### Manifest schema
-
-```json
-{
-  "product": "Nova",
-  "version": "0.2.0",
-  "channel": "stable",
-  "platform": "windows-x64",
-  "minimum_updater_version": "0.1.0",
-  "release_date": "2026-12-21",
-  "release_notes": "Nova 0.2.0",
-  "package_url": "https://example.com/nova/Nova-0.2.0-windows-x64.zip",
-  "package_sha256": "<sha256 of the zip>",
-  "min_windows": "10.0",
-  "signature": "<hex ed25519 signature>"
-}
-```
-
-The signature is over the canonical JSON with `signature` blanked
-(`updater::canonical_manifest_bytes`). Both signer and verifier must produce the
-same field order — the struct declaration order guarantees this.
+Upload the zip and `SHA256SUMS` as assets of a GitHub release.
 
 ## Installing / updating
 
 ### End users (automatic)
 
-- `nova update` checks the manifest URL baked at build time, verifies the
-  Ed25519 signature and the package SHA-256, downloads, stages, applies via the
-  separate `nova-updater.exe` (so the running `nova.exe` is not locked), verifies
-  the new build, and rolls back on failure.
-- `nova update --check` / `nova update --version` report only.
+- `nova --check-update` / `nova --update` contact the public GitHub Releases
+  API for https://github.com/Unc0mpiled/Nova (no GitHub account required), parse
+  the latest stable release (drafts and prereleases ignored), compare it against
+  the installed version, and report or install the update.
+- `nova --update --yes` applies without interactive confirmation.
+- The update package is the `Nova-<version>-windows-x64.zip` release asset. It
+  is verified against the release-provided `SHA256SUMS` checksum before
+  extraction, staged to a temp directory, and installed with backup and rollback.
+  The running `nova.exe` is never overwritten in place: the separate
+  `nova-updater.exe` helper performs the swap after the current process exits.
+  User configuration and data outside the install directory are preserved.
 
 ### Manual / offline
 
 ```powershell
 # Install or upgrade from a local package (verifies optional SHA-256)
 .\installer\Install-Nova.ps1 -Package .\Nova-0.2.0-windows-x64.zip -ExpectedSha256 <hex>
-
-# Install/upgrade from a signed remote release
-.\installer\Install-Nova.ps1 -ManifestUrl <url>/manifest.json -PubKey <hex>
 
 # Uninstall
 .\installer\Install-Nova.ps1 -Uninstall
@@ -148,7 +105,7 @@ Open With > Choose another app (or Settings > Default apps) because writing
 `installer/Install-Nova.ps1` is DEPRECATED and replaced by a stub that refuses to
 run (it had a circular trust problem — verifying a package with an updater
 extracted from that same package — and a destructive uninstall). Use
-`Nova-Setup-x64.exe` to install/upgrade and `nova update` to update.
+`Nova-Setup-x64.exe` to install/upgrade and `nova --update` to update.
 
 Build the single-file installer (static-CRT binaries, staged in a comma-free
 temp dir because the workspace path contains a comma, then copied to `dist/`):
@@ -167,20 +124,9 @@ or uses `INNO_ISCC`. The installer installs per-user to
 `%LOCALAPPDATA%\Programs\Nova`, offers PATH / `.nova` association / desktop
 shortcut / WebView2 / launch options, registers the integrated updater, and its
 uninstaller removes only Nova's own files, shortcuts, association, and PATH
-entry. It is a separate distribution artifact and is intentionally **not** part
-of the signed `manifest.json` (the auto-updater updates the CLI zip, not the
-installer).
+entry. It is a separate distribution artifact.
 
-## Updating the built-in update endpoint/key
-
-`UpdateConfig::from_env` precedence: runtime env var `NOVA_UPDATE_MANIFEST_URL` /
-`NOVA_UPDATE_PUBKEY` → value baked at build time (`build.rs`, from the same env
-when compiling a release) → dev placeholders. To change the endpoint/key for an
-existing build, rebuild with those env vars set, or ship a build with them baked
-in. For field updates without rebuilding, the installer/CI should produce a new
-build with the new values baked.
-
-## Signing and known limitations
+## Known limitations
 
 - The installer and binaries are **not** Authenticode-signed by default. Smart
   Screen/unknown-publisher warnings may appear. To sign, add a code-signing
@@ -196,28 +142,22 @@ build with the new values baked.
 - The options page carries a live summary and the built-in Ready page shows the
   install directory; a separate custom "Ready" page was not added to avoid
   page-order/layout risk that could not be visually verified here.
-- `nova update` requires the update manifest URL/public key to be configured at
-  build time (repo variables/secrets). Until then it reports NOT configured.
 
-## Testing the updater locally
+## Testing the update path locally
 
-The integration suite (`tests/update_test.rs`) spins a local HTTP server, builds a
-signed package with a throwaway dev keypair, and exercises check/download/
-verify/apply/rollback plus signature and hash rejection. Run:
+The GitHub Releases API client is covered by `tests/github_release_tests.rs`,
+which spins a local mock HTTP server (canned release/checksum responses; never
+contacts GitHub) and exercises release parsing, draft/prerelease filtering,
+update detection, checksum verification, and download failures. Run:
 
 ```powershell
-cargo test --test update_test
+cargo test --test github_release_tests
 ```
 
 ## Troubleshooting
 
-- **`doctor` says NOT configured** — no real manifest URL/public key baked in;
-  set `NOVA_UPDATE_MANIFEST_URL` / `NOVA_UPDATE_PUBKEY` at build time or via env.
-- **Signature verification failed** — the manifest was signed with a different
-  key than the baked public key, or `package_url` was rewritten without
-  re-signing (always re-sign after editing a manifest).
-- **SHA-256 mismatch** — the package file is corrupt/tampered or the manifest
-  is stale; rebuild and repackage.
+- **SHA-256 mismatch** — the package file is corrupt/tampered or the checksums
+  are stale; rebuild and repackage.
 - **Apply failed / rolled back** — the new `nova.exe --version` did not succeed
   (e.g. missing DLL or bad package); the backup is restored. Check the staged
   package contents.

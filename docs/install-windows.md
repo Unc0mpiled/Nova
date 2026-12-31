@@ -20,9 +20,9 @@ also accepts `build` in place of `compile`. Use Windows Settings > Apps to
 uninstall Nova. If the command is unavailable, check the selected install
 directory and the user PATH, then open a new terminal.
 
-Update availability depends on the release source configured for the installed
-build. `nova update --check` reports whether that build can check for updates.
-No published release or successful update is implied by these instructions.
+Update availability is checked against the public GitHub Releases API for
+[Unc0mpiled/Nova](https://github.com/Unc0mpiled/Nova). `nova --check-update`
+reports whether the installed version is current.
 
 ## Building the installer
 

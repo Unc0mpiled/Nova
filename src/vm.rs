@@ -705,23 +705,29 @@ impl Vm {
                         VmError::new(format!("Undefined function '{}'.", function))
                     })?;
 
-                // Capture the current lexical environment: the outer closure
-                // environment (if any) overlaid with the current locals.
+                // Capture the current lexical environment.
+                //
+                // Inside a function, the function's locals Arc is the captured
+                // environment itself (shared, so assignments made after the
+                // lambda is created are visible to it). Inside another closure
+                // the outer closure environment is shared and the current
+                // locals are merged into it. The two Arcs are the same object
+                // in the first case, so they must not be locked twice here.
                 let captured = if let Some(env) = &self.closure_env {
+                    let mut captured_guard = env.lock().unwrap();
+                    if let Some(locals) = self.locals.last() {
+                        if !Arc::ptr_eq(env, locals) {
+                            for (key, value) in locals.lock().unwrap().iter() {
+                                captured_guard.insert(key.clone(), value.clone());
+                            }
+                        }
+                    }
                     env.clone()
                 } else if let Some(locals) = self.locals.last() {
                     locals.clone()
                 } else {
                     Arc::new(Mutex::new(HashMap::new()))
                 };
-
-                if let Some(locals) = self.locals.last() {
-                    let mut captured_guard = captured.lock().unwrap();
-                    let locals_guard = locals.lock().unwrap();
-                    for (key, value) in locals_guard.iter() {
-                        captured_guard.insert(key.clone(), value.clone());
-                    }
-                }
 
                 self.stack.push(Value::Closure {
                     function: func,
@@ -1303,9 +1309,9 @@ impl Vm {
         child.import_chain = self.import_chain.clone();
         child.globals = module.globals.clone();
         child.imported_names = module.imported_names.clone();
-        // Imported functions execute against their own module environment.
-        // Ordinary Nova functions keep the language's non-capturing scope rule.
-        child.imported_names.extend(module.globals.keys().cloned());
+        // A module function reads the top-level variables of the module in
+        // which it is defined (the child VM's globals), never another module's.
+        // Assignments inside the function stay local.
         child.functions = module.functions.clone();
         child.ip = function.entry_point;
         child.single_call = true;
@@ -2367,11 +2373,13 @@ impl Vm {
                 return Some(value.clone());
             }
         }
-        // Only check globals if at top level (no locals) or if name is imported
-        if self.locals.is_empty() || self.imported_names.contains(name) {
-            if let Some(value) = self.globals.get(name) {
-                return Some(value.clone());
-            }
+        // Functions can read the top-level variables of the module in which
+        // they are defined (the entry module or an imported module). Other
+        // modules' variables stay hidden unless accessed through a module
+        // reference. Assignments inside a function create or update a local
+        // binding instead of mutating the module namespace.
+        if let Some(value) = self.globals.get(name) {
+            return Some(value.clone());
         }
         None
     }
@@ -2788,17 +2796,53 @@ mod runtime_tests {
     }
 
     #[test]
-    fn imported_modules_do_not_enable_global_variable_capture() {
+    fn functions_read_their_own_module_variables() {
         let source = "get Math\noutside = 4\nfunction calculate():\n    return(outside)\nanswer = calculate()\nstop";
 
-        let tokens = Lexer::new(source).tokenize().unwrap();
-        let program = Parser::new(tokens).parse().unwrap();
-        let chunk = compiler::compile(&program).unwrap();
+        let vm = execute_source(source).unwrap();
 
-        let mut vm = Vm::new(chunk);
-        let error = vm.run().unwrap_err();
+        assert_eq!(vm.globals().get("answer"), Some(&Value::Int(4)));
+    }
 
-        assert!(error.to_string().contains("Undefined variable 'outside'"));
+    #[test]
+    fn function_assignment_creates_a_local_and_does_not_mutate_module_variables() {
+        let source = "outside = 1\nfunction overwrite():\n    outside = 7\n    return outside\nresult = overwrite()\nstop";
+
+        let vm = execute_source(source).unwrap();
+
+        assert_eq!(vm.globals().get("result"), Some(&Value::Int(7)));
+        assert_eq!(vm.globals().get("outside"), Some(&Value::Int(1)));
+    }
+
+    #[test]
+    fn lambda_inside_function_shares_captured_locals() {
+        // Creating a lambda inside a function used to deadlock the VM; the
+        // captured environment is the function's locals, so assignment after
+        // creation must be visible to the lambda.
+        let source = "function make():\n    x = 0\n    f = lambda ignored: x\n    x = 5\n    return f\ng = make()\nanswer = g(0)\nstop";
+
+        let vm = execute_source(source).unwrap();
+
+        assert_eq!(vm.globals().get("answer"), Some(&Value::Int(5)));
+    }
+
+    #[test]
+    fn sibling_closures_share_the_same_captured_environment() {
+        let source = "function make():\n    x = 0\n    first = lambda ignored: x\n    x = 5\n    second = lambda ignored: x\n    return first, second\na, b = make()\nanswer_a = a(0)\nanswer_b = b(0)\nstop";
+
+        let vm = execute_source(source).unwrap();
+
+        assert_eq!(vm.globals().get("answer_a"), Some(&Value::Int(5)));
+        assert_eq!(vm.globals().get("answer_b"), Some(&Value::Int(5)));
+    }
+
+    #[test]
+    fn nested_lambdas_compile_and_capture_outer_scopes() {
+        let source = "function outer(a):\n    return lambda b: lambda c: a + b + c\nh = outer(1)\ninner = h(2)\nanswer = inner(3)\nstop";
+
+        let vm = execute_source(source).unwrap();
+
+        assert_eq!(vm.globals().get("answer"), Some(&Value::Int(6)));
     }
 
     #[test]

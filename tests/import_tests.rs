@@ -155,3 +155,23 @@ fn module_resolution_uses_importing_file_not_process_directory() {
     vm.run().unwrap();
     assert_eq!(vm.take_output(), ["1.0"]);
 }
+
+#[test]
+fn module_functions_read_their_own_module_variables_but_not_other_modules() {
+    let p = Project::new();
+    p.write("secret.nova", "hidden = 7\nstop\n");
+    p.write(
+        "state.nova",
+        "value = 1\nfunction read():\n    return value\nstop\n",
+    );
+    p.write("reader.nova", "function peek():\n    return hidden\nstop\n");
+    let (out, _) = p
+        .run("get state\nstate.value = 8\nprint(state.value, state.read())\nstop")
+        .unwrap();
+    assert_eq!(out, ["8 8"]);
+    let error = p.run("get reader\nprint(reader.peek())\nstop").unwrap_err();
+    assert!(
+        error.contains("Undefined variable 'hidden'"),
+        "unexpected error: {error}"
+    );
+}

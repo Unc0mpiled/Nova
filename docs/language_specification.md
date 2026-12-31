@@ -1,7 +1,7 @@
 # Nova — Language Specification
 
 **Design document revision:** 0.2
-**Cargo package version:** 0.1.0
+**Cargo package version:** 0.1.1
 **Status:** In Development  
 **Language:** Nova
 
@@ -458,12 +458,19 @@ Information can leave a function through explicitly returned values.
 
 Functions receive external values through their parameters.
 
-Functions should not automatically access variables from outside their own scope. External values should be passed through parameters.
+Functions receive external values through their parameters.
 
-Parameters, local assignments, and imports form the function's local scope.
-Globals and module bindings do not implicitly pass into a function. A function
-that uses `Math`, `UI`, or another module must bind it inside the function with
-`get` or receive needed values through parameters.
+A function can read the top-level variables and module bindings of the module
+in which it is defined (the entry module or an imported source module). Other
+modules' variables are not visible unless passed through parameters or reached
+through a module reference (`pkg.value`).
+
+Parameters and local assignments form the function's local scope. Assigning a
+variable inside a function creates or updates a function-local binding; it
+does not change module-level state. Lambdas capture the enclosing function's
+local scope by shared reference, so assignments made in the enclosing function
+after the lambda is created are visible to the lambda (and to sibling lambdas
+created in the same scope).
 
 ## 7.7 Function Rules
 
@@ -480,11 +487,14 @@ that uses `Math`, `UI`, or another module must bind it inside the function with
 ## 8.1 Operators and numeric behavior
 
 In increasing precedence, expressions support `or`, `and`, equality and
-ordered comparisons, `+` / `-`, `*` / `/`, and unary `not` / `-`. Parentheses
-can group expressions. `and` and `or` short-circuit and produce `Bool` values.
-The VM handles modulo and power bytecode instructions, but `%` and `^` are not
-currently Nova source operators and the compiler does not emit those
-instructions.
+ordered comparisons, `+` / `-`, `*` / `/` / `%`, unary `not` / `-`, and
+right-associative power `**` (power binds tighter than unary minus, so
+`-2 ** 2` is `-4`). `^` is not a power operator. Parentheses can group
+expressions. `and` and `or` short-circuit.
+
+Modulo and power are supported in both the native backend and the legacy VM;
+division, modulo, and power (with a negative or fractional exponent) follow
+the numeric rules below. `%` on zero reports `modulo_by_zero`.
 
 Integer addition, subtraction, multiplication, and negation report overflow.
 Mixed integer/float arithmetic produces a `Float`; `/` always produces a
@@ -608,14 +618,37 @@ module boundaries may not reflect later mutations.
 # 10. Standard Library
 
 Nova provides built-in modules through the `get` and `from … get` forms.
+Every module below is registered in every build; the native compiler accepts
+only the subset marked "yes" in the Native column (the rest are reachable only
+through the `legacy-vm` VM).
 
-| Module | Current exports |
-|---|---|
-| `Math` | `pi`, `e`, `tau`, `abs`, `sqrt`, `sin`, `cos`, `tan`, `floor`, `ceil`, `round`, `min`, `max`, `pow` |
-| `Time` | `now`, `unix`, `sleep`, `sleep_ms` |
-| `String` | `upper`, `lower`, `trim`, `contains`, `replace`, `split`, `join` |
-| `Collections` | `len`, `contains`, `keys`, `values` |
-| `UI` | Experimental Windows desktop windows and controls; requires WebView2 |
+| Module | Current exports | Native |
+|---|---|---|
+| `Math` | `pi`, `e`, `tau`, `abs`, `sqrt`, `sin`, `cos`, `tan`, `floor`, `ceil`, `round`, `min`, `max`, `pow` | yes |
+| `Time` | `now`, `unix`, `sleep`, `sleep_ms` | yes |
+| `String` | `upper`, `lower`, `trim`, `contains`, `starts_with`, `ends_with`, `find`, `count`, `replace`, `split`, `join`, `lines` | yes |
+| `Collections` | `len`, `contains`, `keys`, `values`, `get`, `first`, `last`, `index_of`, `append`, `insert`, `remove_at`, `reverse` | yes |
+| `Files` | `read`, `read_bytes`, `read_lines`, `write`, `append`, `write_bytes`, `exists`, `size`, `extension`, `name`, `parent`, `is_file`, `info`, `copy`, `move`, `rename`, `delete`, `create` | yes |
+| `Directories` | `create`, `create_all`, `delete`, `delete_all`, `exists`, `list`, `current`, `change`, `info` | yes |
+| `Paths` | `join`, `normalize`, `absolute`, `relative`, `extension`, `filename`, `parent`, `exists` | yes |
+| `System` | `os`, `architecture`, `username`, `hostname`, `current_directory`, `executable_path`, `home_directory`, `temporary_directory`, `environment`, `set_environment`, `available_parallelism`, `args` | yes |
+| `UI` | `window`, `row`, `column`, `container`, `text`, `show` (the full control set is VM-only) | partial |
+| `JSON` | `parse`, `stringify`, `read`, `write` | no |
+| `Random` | `integer`, `float`, `boolean`, `choice`, `shuffle`, `seed` | no |
+| `Crypto` | `sha256`, `sha512`, `hmac_sha256`, `random_bytes` | no |
+| `CSV` | `parse`, `stringify`, `read`, `write` | no |
+| `Logging` | `info`, `warning`, `error` | no |
+| `DateTime` | `now`, `today`, `parse`, `format` | no |
+| `Process` | `list`, `find`, `info`, `exists`, `start`, `is_running`, `pid`, `pids`, `open`, `close`, `memory_info`, `inject_dll`, `kill`, `suspend`, `resume` | no |
+| `Program` | `list`, `find`, `info`, `exists` | no |
+| `HTTP` | `get`, `post`, `download` | no |
+| `Network` | `resolve` | no |
+| `Archive` | `list`, `extract`, `create` | no |
+| `Image` | `load`, `width`, `height`, `dimensions`, `resize`, `crop`, `rotate`, `flip`, `convert`, `pixel` | no |
+| `Automation` | `click`, `move`, `position`, `key_press`, `type_text`, `scroll` | no |
+| `Draw` | `rectangle`, `circle`, `line`, `clear`, `commands` | no |
+| `Memory` | allocator and typed memory access family | no |
+| `Windows` | Windows API namespaces (Memory, Process, Inject, Thread, System, Token, Library, Native, Registry, Window, Clipboard) | no |
 
 Source files are also modules. `get src.player` resolves `src/player.nova`
 relative to the importing file, creates the `player` namespace, and runs its
@@ -627,21 +660,17 @@ Imports from the built-in registry and host-registered modules retain the same
 `get` and `from … get` syntax. See [the syntax reference](syntax.md) and
 [standard-library reference](standard_library.md).
 
-Other planned modules include:
-
-| Module | Intended Purpose |
-|---|---|
-| `Files` | File creation, reading, writing, and management |
-| `Program` | Program and application information |
-| `System` | Operating system functionality |
-| `Network` | Networking functionality |
-
 # 11. Implementation Status and Future Development
 
-Nova currently has a Rust lexer, parser, bytecode compiler, virtual machine, and
-command-line runner. It also retains a partial AST runtime helper. The compiler
-and VM are the complete primary execution path. Cargo package version `0.1.0`
-is separate from this specification's design revision `0.2`.
+Nova has a Rust lexer, parser, a default native compiler (Nova source is
+lowered to generated Rust and compiled through rustc/LLVM into a standalone
+executable), and an opt-in legacy bytecode VM behind the `legacy-vm` Cargo
+feature. The native compiler is the default execution path and supports all
+language syntax plus the portable standard-library subset; the legacy VM
+additionally provides the Windows API, Automation, Draw, Memory and full UI
+modules. A partial AST runtime helper is retained for tests and shared
+semantics. Cargo package version `0.1.2` is separate from this specification's
+design revision `0.2`.
 
 Planned development includes native extensions, distribution packages, and
 measured performance improvements. Classes and objects are implemented; see

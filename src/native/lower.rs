@@ -22,6 +22,9 @@ struct Lower {
     next_lambda: usize,
     loop_depth: usize,
     in_function: bool,
+    /// Canonical directory of the entry program. Imports must stay inside it,
+    /// matching the legacy VM's module containment rule.
+    root: PathBuf,
 }
 
 fn parse(path: &Path) -> Result<Program, String> {
@@ -107,6 +110,13 @@ impl Lower {
         let path = path
             .canonicalize()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !path.starts_with(&self.root) {
+            return Err(format!(
+                "ImportError: {} resolves outside the project directory {}.",
+                path.display(),
+                self.root.display()
+            ));
+        }
         if let Some(id) = self.paths.get(&path) {
             return Ok(id.clone());
         }
@@ -635,7 +645,7 @@ impl Lower {
             } else {
                 "return Err(rt::Fault::new(\"Missing argument.\"))".into()
             };
-            s.push_str(&format!(" {{ let value = match args.next() {{ Some(v) => v, None => {{ {default} }} }}; env.insert({}.into(), value); }}", quoted(p)));
+            s.push_str(&format!(" {{ let value = match args.next() {{ Some(v) => v, None => {{ {default} }} }}; rt::bind(&env, {}, value); }}", quoted(p)));
         }
         let previous = self.in_function;
         self.in_function = true;
@@ -739,7 +749,7 @@ impl Lower {
             let body = self
                 .block(&top, &ns)
                 .map_err(|e| format!("{}: {e}", self.modules[i].path.display()))?;
-            initializers.push_str(&format!("{} => {{ let mut env = Env::new(); let flow = (|| -> rt::R<Flow> {{ {body} Ok(Flow::Next) }})(); match flow? {{ Flow::Next => Ok(env), _ => Err(rt::Fault::new(\"Invalid top-level control flow.\")) }} }},", quoted(&ns)));
+            initializers.push_str(&format!("{} => {{ let mut env = rt::begin_module({}); let flow = (|| -> rt::R<Flow> {{ {body} Ok(Flow::Next) }})(); match flow? {{ Flow::Next => Ok(env), _ => Err(rt::Fault::new(\"Invalid top-level control flow.\")) }} }},", quoted(&ns), quoted(&ns)));
         }
         let mut index = 0;
         while index < self.lambdas.len() {
@@ -755,11 +765,17 @@ impl Lower {
             );
             for ((p, _), i) in params.iter().zip(0..) {
                 s.push_str(&format!(
-                    " env.insert({}.into(), args[{i}].clone());",
+                    " rt::bind(&env, {}, args[{i}].clone());",
                     quoted(p)
                 ));
             }
-            s.push_str(&format!(" Ok({}) }},", self.expr(&body, &ns)?));
+            // A lambda body is function-like: lambdas nested inside it must
+            // capture the enclosing environment, not an empty one.
+            let previous_in_function = self.in_function;
+            self.in_function = true;
+            let body_code = self.expr(&body, &ns);
+            self.in_function = previous_in_function;
+            s.push_str(&format!(" Ok({}) }},", body_code?));
             dispatch.push_str(&s);
             index += 1;
         }
@@ -875,6 +891,13 @@ fn main() {{
 
 /// Lower a source file and its imports to a standalone Rust compilation unit.
 pub fn generate(path: &Path) -> Result<String, String> {
+    let entry = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let root = entry
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     let mut lower = Lower {
         modules: Vec::new(),
         paths: HashMap::new(),
@@ -883,6 +906,7 @@ pub fn generate(path: &Path) -> Result<String, String> {
         next_lambda: 0,
         loop_depth: 0,
         in_function: false,
+        root,
     };
     lower.load(path)?;
     lower.emit()

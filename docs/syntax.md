@@ -14,11 +14,10 @@ Variables are dynamic and can change type when reassigned:
     total = 2 + 3 * 4
     active = score == "ten" and not false
 
-Supported expression operators are `+`, `-`, `*`, `/`, the comparison
-operators, and the word operators `and`, `or`, and `not`. `and` and `or`
-short-circuit and return `Bool` values. The VM handles modulo and power
-instructions supplied in bytecode, but `%` and `^` are not Nova source
-operators and the compiler does not emit them.
+Supported expression operators are `+`, `-`, `*`, `/`, `%`, `**` (power), the
+comparison operators, and the word operators `and`, `or`, and `not`. `and` and
+`or` short-circuit. `**` is right-associative and binds tighter than unary
+minus (`-2 ** 2` is `-4`); `%` is modulo. `^` is not a power operator.
 
 Strings support `\n`, `\t`, `\r`, `\\`, `\"`, and `\'`. Unsupported
 escapes and unescaped newlines produce lexer errors. Escapes decode once.
@@ -66,8 +65,10 @@ expression as a repeat count. A maximum count and a delay are optional.
 
 ## Functions
 
-Functions are declared at the top level. Their variables are local, and they
-do not implicitly capture global variables:
+Functions are declared at the top level. Their variables are local. A function
+can read the top-level variables and module imports of the module in which it
+is defined, but never another module's variables. Assigning a variable inside
+a function creates or updates a function-local binding:
 
     function add(a, b):
         return(a + b)

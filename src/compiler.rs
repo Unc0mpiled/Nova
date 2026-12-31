@@ -23,6 +23,8 @@ pub struct Compiler {
     /// Lambda expressions awaiting body compilation after `stop`.
     /// Each entry is (mangled name, parameters, body, define_function position).
     lambdas: Vec<(String, Vec<String>, Box<Expression>, usize)>,
+    /// Monotonic counter for lambda names so nested lambdas never collide.
+    next_lambda: usize,
     /// Function metadata for default parameter handling during calls.
     function_metadata: HashMap<String, FunctionMetadata>,
 }
@@ -312,31 +314,34 @@ impl Compiler {
         }
 
         // Compile lambda bodies after `stop`, mirroring top-level functions and
-        // class methods.
-        let lambdas = std::mem::take(&mut self.lambdas);
-        for (mangled, parameters, body, declaration) in lambdas {
-            self.function_depth = 1;
-            self.loop_breaks.clear();
+        // class methods. Compiling a lambda body can discover more lambdas
+        // (nested lambdas), so drain the work list until it is empty.
+        while !self.lambdas.is_empty() {
+            let lambdas = std::mem::take(&mut self.lambdas);
+            for (mangled, parameters, body, declaration) in lambdas {
+                self.function_depth = 1;
+                self.loop_breaks.clear();
 
-            let entry_point = self.chunk.instruction_count();
+                let entry_point = self.chunk.instruction_count();
 
-            self.compile_expression(&body)?;
+                self.compile_expression(&body)?;
 
-            self.chunk.write(Instruction::Return { value_count: 1 });
+                self.chunk.write(Instruction::Return { value_count: 1 });
 
-            let end_point = self.chunk.instruction_count();
+                let end_point = self.chunk.instruction_count();
 
-            self.chunk.patch(
-                declaration,
-                Instruction::DefineFunction {
-                    name: mangled,
-                    parameters,
-                    entry_point,
-                    end_point,
-                },
-            )?;
+                self.chunk.patch(
+                    declaration,
+                    Instruction::DefineFunction {
+                        name: mangled,
+                        parameters,
+                        entry_point,
+                        end_point,
+                    },
+                )?;
 
-            self.function_depth = 0;
+                self.function_depth = 0;
+            }
         }
 
         Ok(self.chunk)
@@ -1020,7 +1025,8 @@ impl Compiler {
             }
 
             Expression::Lambda { parameters, body } => {
-                let mangled = format!("__lambda_{}", self.lambdas.len());
+                let mangled = format!("__lambda_{}", self.next_lambda);
+                self.next_lambda += 1;
 
                 let declaration = self.chunk.write(Instruction::DefineFunction {
                     name: String::new(),

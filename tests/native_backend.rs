@@ -154,6 +154,31 @@ fn native_programs_match_vm_and_are_executables() {
             "get helper.nova\nfrom Math get sqrt, pi as circle\nprint(helper.square(3), sqrt(16), circle > 3)\nstop\n",
             "9 4 true\n",
         ),
+        (
+            "closure_after_mutation",
+            "function make():\n    x = 0\n    f = lambda ignored: x\n    x = 5\n    return f\ng = make()\nprint(g(0))\nstop\n",
+            "5\n",
+        ),
+        (
+            "closure_siblings",
+            "function make():\n    x = 0\n    a = lambda ignored: x\n    x = 5\n    b = lambda ignored: x\n    return a, b\na, b = make()\nprint(a(0), b(0))\nstop\n",
+            "5 5\n",
+        ),
+        (
+            "closure_nested",
+            "function outer(a):\n    return lambda b: lambda c: a + b + c\nh = outer(1)\ninner = h(2)\nprint(inner(3))\nstop\n",
+            "6\n",
+        ),
+        (
+            "function_reads_module_global",
+            "x = 4\nfunction getx():\n    return x\nprint(getx())\nstop\n",
+            "4\n",
+        ),
+        (
+            "function_assignment_is_local",
+            "x = 4\nfunction change():\n    x = 9\n    return x\nprint(change(), x)\nstop\n",
+            "9 4\n",
+        ),
     ];
     std::fs::write(
         dir.0.join("helper.nova"),
@@ -291,4 +316,28 @@ fn native_closure_captures_function_locals() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(run.stdout, b"7\n");
+}
+
+#[test]
+fn module_functions_cannot_read_another_modules_variables() {
+    let dir = Directory::new();
+    std::fs::write(dir.0.join("secret.nova"), "hidden = 7\nstop\n").unwrap();
+    std::fs::write(
+        dir.0.join("reader.nova"),
+        "function peek():\n    return hidden\nstop\n",
+    )
+    .unwrap();
+    let input = dir.0.join("main.nova");
+    std::fs::write(&input, "get reader\nprint(reader.peek())\nstop\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_nova"))
+        .arg("run")
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("Undefined variable 'hidden'"),
+        "unexpected error: {stderr}"
+    );
 }

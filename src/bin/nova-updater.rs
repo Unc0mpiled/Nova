@@ -11,11 +11,6 @@ use std::path::Path;
 
 use nova::updater;
 
-fn die(msg: &str) -> ! {
-    eprintln!("nova-updater: {msg}");
-    std::process::exit(1);
-}
-
 fn apply(path: &Path, install_dir: &Path, wait: bool) -> Result<String, String> {
     let staged = if path.is_dir() {
         path.to_path_buf()
@@ -49,13 +44,7 @@ fn main() {
     // Parse `--flag value` pairs (consuming the value) plus boolean flags.
     let mut flags: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut i = 0usize;
-    let value_flags = [
-        "--apply",
-        "--install-dir",
-        "--verify-manifest",
-        "--pubkey",
-        "--package-sha",
-    ];
+    let value_flags = ["--apply", "--install-dir"];
     while i < args.len() {
         let a = args[i].as_str();
         match a {
@@ -85,9 +74,6 @@ fn main() {
 
     if flags.contains_key("--help") {
         println!("Usage: nova-updater --apply <staged_dir|zip> --install-dir <dir>");
-        println!(
-            "       nova-updater --verify-manifest <manifest.json> --pubkey <hex> [--package-sha <hex>]"
-        );
         return;
     }
     if flags.contains_key("version") {
@@ -115,30 +101,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-    } else if flags.contains_key("--verify-manifest") {
-        let manifest = flags.get("--verify-manifest").cloned().unwrap_or_default();
-        let pubkey = flags.get("--pubkey").cloned().unwrap_or_default();
-        let pkg_sha = flags.get("--package-sha").cloned();
-        if manifest.is_empty() || pubkey.is_empty() {
-            eprintln!("nova-updater: --verify-manifest and --pubkey are required");
-            std::process::exit(2);
-        }
-        let text = std::fs::read_to_string(&manifest)
-            .unwrap_or_else(|e| die(&format!("read manifest: {e}")));
-        let parsed: nova::updater::Manifest =
-            serde_json::from_str(&text).unwrap_or_else(|e| die(&format!("parse manifest: {e}")));
-        let key = updater::parse_public_key(&pubkey).unwrap_or_else(|e| die(&e));
-        updater::verify_manifest(&parsed, &key).unwrap_or_else(|e| die(&e));
-        if let Some(expected) = pkg_sha {
-            if !parsed.package_sha256.eq_ignore_ascii_case(&expected) {
-                die(&format!(
-                    "package SHA-256 mismatch: manifest {} != expected {expected}",
-                    parsed.package_sha256
-                ));
-            }
-        }
-        println!("manifest OK (version {})", parsed.version);
-        std::process::exit(0);
     } else {
         eprintln!("Usage: nova-updater --apply <staged_dir|zip> --install-dir <dir>");
         std::process::exit(2);

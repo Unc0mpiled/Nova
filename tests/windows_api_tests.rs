@@ -1876,3 +1876,39 @@ fn windows_clipboard_roundtrips_text_and_restores_previous_value() {
     call_ok("Windows.Clipboard", "set_text", &[restore]);
     assert!(try_call("Windows.Clipboard", "set_text", &[Value::from("bad\0text")]).is_err());
 }
+
+#[test]
+fn windows_window_children_ignore_stale_last_error() {
+    let visible = call_ok(
+        "Windows.Window",
+        "list",
+        &[Value::Dictionary(vec![(
+            "visible".into(),
+            Value::Bool(true),
+        )])],
+    );
+    let visible_list = list(&visible);
+    assert!(!visible_list.is_empty());
+
+    let mut checked = 0usize;
+    for entry in visible_list {
+        let hwnd = int_field(entry, "hwnd");
+        if !matches!(
+            try_call("Windows.Window", "valid", &[Value::Int(hwnd)]),
+            Ok(Value::Bool(true))
+        ) {
+            continue;
+        }
+        // Seed the thread error with a stale failure code. EnumChildWindows
+        // returns FALSE with ERROR_SUCCESS for windows that have no children;
+        // that zero return must not be reported as a failure using the stale
+        // error from an earlier call.
+        call_ok("Windows.Native", "set_last_error", &[Value::Int(87)]);
+        assert!(
+            try_call("Windows.Window", "children", &[Value::Int(hwnd)]).is_ok(),
+            "Windows.Window.children failed for hwnd {hwnd}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "expected at least one visible window to query");
+}

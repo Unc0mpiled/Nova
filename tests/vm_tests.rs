@@ -177,14 +177,13 @@ fn functions_support_parameters_recursion_and_local_scope() {
 }
 
 #[test]
-fn functions_do_not_capture_global_variables() {
-    let chunk = compile_source(
-        "outside = 4\nfunction read_outside():\n    return(outside)\nresult = read_outside()\nstop",
-    )
-    .unwrap();
-    let mut vm = Vm::new(chunk);
-    let error = vm.run().unwrap_err();
-    assert!(error.to_string().contains("Undefined variable 'outside'"));
+fn functions_read_module_globals_but_do_not_mutate_them() {
+    let vm = run_source(
+        "outside = 4\nfunction read_outside():\n    return(outside)\nfunction write_outside():\n    outside = 9\n    return(outside)\nresult = read_outside()\nwritten = write_outside()\nstop",
+    );
+    assert_eq!(vm.globals().get("result"), Some(&Value::Int(4)));
+    assert_eq!(vm.globals().get("written"), Some(&Value::Int(9)));
+    assert_eq!(vm.globals().get("outside"), Some(&Value::Int(4)));
 }
 
 #[test]

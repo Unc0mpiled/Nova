@@ -88,8 +88,10 @@ legacy widget, event, styling or layout API. Unsupported UI calls produce an
 error. Other legacy modules are not yet available in native builds.
 Imports of unsupported modules produce an error. Module source files are resolved during compilation, including imports
 inside conditional code. The generated program does not load new Nova source
-files at runtime. Lambda captures are snapshots of the local environment.
-Full legacy parity has not been established.
+files at runtime. Imports are confined to the entry program's directory tree,
+matching the legacy VM. Lambda capture shares the enclosing function's local
+environment (assignments made after the lambda is created are visible to it),
+matching the legacy VM. Full legacy parity has not been established.
 
 The old bytecode compiler and VM remain behind the `legacy-vm` Cargo feature
 for regression tests and API compatibility. Normal builds do not compile those
@@ -112,7 +114,7 @@ linker. Linux distribution packaging has not been implemented or verified.
 
 ```powershell
 ./packaging/build-installer.ps1
-./packaging/package.ps1 -Channel dev
+./packaging/package.ps1 -Version 0.1.1
 ```
 
 ## Verification

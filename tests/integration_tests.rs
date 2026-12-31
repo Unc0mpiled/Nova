@@ -384,7 +384,7 @@ fn cli_errors_include_the_source_path_and_runtime_location() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains(&source_path.display().to_string()));
-    assert!(stderr.contains("line 1, column 12"));
+    assert!(stderr.contains("1:12"));
 }
 
 #[test]

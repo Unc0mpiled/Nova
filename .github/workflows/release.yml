@@ -8,13 +8,6 @@ on:
 permissions:
   contents: write
 
-env:
-  # Baked into the release binary at build time (build.rs) so it knows where to
-  # check for updates and which key to trust. Override with repo variables as needed.
-  NOVA_UPDATE_MANIFEST_URL: ${{ vars.NOVA_UPDATE_MANIFEST_URL || 'https://OFFICIAL_RELEASE_URL/manifest.json' }}
-  NOVA_UPDATE_PUBKEY: ${{ secrets.NOVA_UPDATE_PUBKEY }}
-  NOVA_SIGNING_KEY: ${{ secrets.NOVA_SIGNING_KEY }}
-
 jobs:
   test:
     name: Test (${{ matrix.os }})
@@ -56,10 +49,19 @@ jobs:
           $v = "${{ github.ref_name }}".TrimStart("v")
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      - name: Package & sign
+      - name: Verify tag matches Cargo.toml version
         shell: pwsh
         run: |
-          .\packaging\package.ps1 -Version ${{ steps.ver.outputs.version }} -Channel stable -PackageUrl "${{ env.NOVA_UPDATE_MANIFEST_URL -replace '/manifest.json$','/Nova-${{ steps.ver.outputs.version }}-windows-x64.zip' }}" -SignKeyEnv NOVA_SIGNING_KEY
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=' | Select-Object -First 1).Line.Split('"')[1]
+          if ($cargo -ne "${{ steps.ver.outputs.version }}") {
+            throw "GitHub tag v${{ steps.ver.outputs.version }} does not match Cargo.toml version $cargo"
+          }
+          Write-Host "Tag ${{ github.ref_name }} matches Cargo.toml version $cargo"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          .\packaging\package.ps1 -Version ${{ steps.ver.outputs.version }}
 
       - name: Install Inno Setup
         shell: pwsh
@@ -84,7 +86,6 @@ jobs:
           path: |
             dist/Nova-*-windows-x64.zip
             dist/Nova-Setup-x64.exe
-            dist/manifest.json
             dist/SHA256SUMS
 
       - name: Create GitHub Release
@@ -96,26 +97,4 @@ jobs:
           gh release create "v$v" `
             --title "Nova v$v" `
             --notes "Nova v$v ($($env:RUNNER_OS)). See SHA256SUMS." `
-            dist/Nova-*-windows-x64.zip dist/Nova-Setup-x64.exe dist/manifest.json dist/SHA256SUMS
-
-      - name: Publish manifest to update endpoint
-        shell: pwsh
-        env:
-          MANIFEST_URL: ${{ env.NOVA_UPDATE_MANIFEST_URL }}
-        run: |
-          if (-not $env:MANIFEST_URL -or $env:MANIFEST_URL -like "*OFFICIAL_RELEASE_URL*") {
-            Write-Warning "NOVA_UPDATE_MANIFEST_URL not configured; skipping manifest publish."
-            exit 0
-          }
-          $base = $env:MANIFEST_URL -replace '/manifest\.json$',''
-          $zip = Get-ChildItem dist/Nova-*-windows-x64.zip | Select-Object -First 1
-          # Rewrite the manifest package_url to the real location, then sign is
-          # already done; publish manifest + package to the update endpoint.
-          $m = Get-Content dist/manifest.json -Raw | ConvertFrom-Json
-          $m.package_url = "$base/$($zip.Name)"
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllText("dist/manifest.json", ($m | ConvertTo-Json -Depth 4), $utf8NoBom)
-          # Re-sign after rewriting package_url so the published manifest is valid.
-          & target\release\nova-sign.exe dist/manifest.json --key $env:NOVA_SIGNING_KEY
-          Invoke-RestMethod -Uri "$env:MANIFEST_URL" -Method Put -InFile dist/manifest.json -ContentType application/json
-          Invoke-RestMethod -Uri "$base/$($zip.Name)" -Method Put -InFile $zip.FullName -ContentType application/octet-stream
+            dist/Nova-*-windows-x64.zip dist/Nova-Setup-x64.exe dist/SHA256SUMS

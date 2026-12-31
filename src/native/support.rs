@@ -3,7 +3,87 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-pub type Env = HashMap<String, Value>;
+/// The native runtime's variable environment.
+///
+/// A function frame holds its own local bindings (`frame`). When a closure is
+/// executing, `captured` additionally points at the environment that was shared
+/// when the lambda was created, so later assignments in the creating function
+/// (and in sibling closures) are visible. Cloning an `Env` shares the maps.
+#[derive(Clone)]
+pub struct Env {
+    frame: Arc<Mutex<HashMap<String, Value>>>,
+    captured: Option<Arc<Mutex<HashMap<String, Value>>>>,
+}
+impl Default for Env {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Env {
+    pub fn new() -> Self {
+        Self {
+            frame: Arc::new(Mutex::new(HashMap::new())),
+            captured: None,
+        }
+    }
+    pub fn with_captured(captured: Arc<Mutex<HashMap<String, Value>>>) -> Self {
+        Self {
+            frame: Arc::new(Mutex::new(HashMap::new())),
+            captured: Some(captured),
+        }
+    }
+    pub fn get(&self, name: &str) -> Option<Value> {
+        if let Some(value) = self.frame.lock().unwrap().get(name) {
+            return Some(value.clone());
+        }
+        if let Some(captured) = &self.captured {
+            if let Some(value) = captured.lock().unwrap().get(name) {
+                return Some(value.clone());
+            }
+        }
+        None
+    }
+    /// Assign a variable. A name that exists in the shared (captured)
+    /// environment of an enclosing closure is updated there; otherwise the
+    /// assignment creates or updates a binding in this frame.
+    pub fn insert(&self, name: String, value: Value) {
+        if let Some(captured) = &self.captured {
+            let mut captured = captured.lock().unwrap();
+            if let Some(slot) = captured.get_mut(&name) {
+                *slot = value;
+                return;
+            }
+        }
+        self.frame.lock().unwrap().insert(name, value);
+    }
+    /// Bind a parameter or local name in this frame, shadowing any captured
+    /// binding of the same name.
+    pub fn bind(&self, name: String, value: Value) {
+        self.frame.lock().unwrap().insert(name, value);
+    }
+    pub fn contains_key(&self, name: &str) -> bool {
+        if self.frame.lock().unwrap().contains_key(name) {
+            return true;
+        }
+        self.captured
+            .as_ref()
+            .is_some_and(|captured| captured.lock().unwrap().contains_key(name))
+    }
+    /// The shared environment a lambda created in this scope captures.
+    /// A lambda created inside another closure shares that closure's captured
+    /// environment and adds the current frame's bindings to it.
+    fn capture(&self) -> Arc<Mutex<HashMap<String, Value>>> {
+        if let Some(captured) = &self.captured {
+            let mut captured_guard = captured.lock().unwrap();
+            for (key, value) in self.frame.lock().unwrap().iter() {
+                captured_guard.insert(key.clone(), value.clone());
+            }
+            captured.clone()
+        } else {
+            self.frame.clone()
+        }
+    }
+}
 pub type R<T> = Result<T, Fault>;
 
 #[derive(Debug, Clone)]
@@ -59,6 +139,19 @@ thread_local! {
     static MODULES: RefCell<HashMap<String, Env>> = RefCell::new(HashMap::new());
     static INITIALIZING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static IMPORTS: RefCell<HashMap<String, Env>> = RefCell::new(HashMap::new());
+    /// Top-level environment of each module, registered as soon as the module
+    /// starts initializing so functions can read their own module's variables.
+    static MODULE_ENVS: RefCell<HashMap<String, Env>> = RefCell::new(HashMap::new());
+}
+
+/// Create and register the top-level environment for a module. Called by the
+/// generated module initializer before running the module body.
+pub fn begin_module(ns: &str) -> Env {
+    let env = Env::new();
+    MODULE_ENVS.with(|m| {
+        m.borrow_mut().insert(ns.to_string(), env.clone());
+    });
+    env
 }
 
 pub fn truth(v: &Value) -> R<bool> {
@@ -84,16 +177,17 @@ pub fn get(env: &Env, ns: &str, name: &str) -> R<Value> {
     if let Some(v) = env.get(name) {
         return Ok(v.clone());
     }
-    if let Some(v) = IMPORTS.with(|m| m.borrow().get(ns).and_then(|e| e.get(name)).cloned()) {
+    if let Some(v) = IMPORTS.with(|m| m.borrow().get(ns).and_then(|e| e.get(name))) {
         return Ok(v);
     }
     if let Some(v) = crate::symbol(ns, name) {
         return Ok(v);
     }
-    if ns != "m0" {
-        if let Some(v) = MODULES.with(|m| m.borrow().get(ns).and_then(|e| e.get(name)).cloned()) {
-            return Ok(v);
-        }
+    // Functions can read the top-level variables of the module in which they
+    // are defined (the entry module or an imported module). Other modules'
+    // variables stay hidden unless accessed through a module reference.
+    if let Some(v) = MODULE_ENVS.with(|m| m.borrow().get(ns).and_then(|e| e.get(name))) {
+        return Ok(v);
     }
     if builtin_module(name) {
         return Ok(Value::ModuleReference(name.into()));
@@ -112,6 +206,11 @@ pub fn record_import(env: &mut Env, ns: &str, name: &str, value: Value) {
             .or_default()
             .insert(name.into(), value);
     });
+}
+/// Bind a function or lambda parameter into the current frame (shadowing any
+/// captured binding with the same name).
+pub fn bind(env: &Env, name: &str, value: Value) {
+    env.bind(name.to_string(), value);
 }
 pub fn builtin_module(name: &str) -> bool {
     matches!(
@@ -159,7 +258,7 @@ pub fn member(object: Value, name: &str) -> R<Value> {
                 return Ok(v);
             }
             MODULES
-                .with(|m| m.borrow().get(id).and_then(|e| e.get(name)).cloned())
+                .with(|m| m.borrow().get(id).and_then(|e| e.get(name)))
                 .ok_or_else(|| Fault::new(format!("Module has no member '{}'.", name)))
         }
         Value::Instance {
@@ -270,7 +369,7 @@ pub fn invoke(callee: Value, args: Vec<Value>) -> R<Value> {
         }
         Value::SourceFunction { module, name } => crate::dispatch(&module, &name, args, None),
         Value::Closure { function, captured } => {
-            let env = captured.lock().unwrap().clone();
+            let env = Env::with_captured(captured);
             crate::dispatch(
                 "",
                 &format!("@lambda{}", function.entry_point),
@@ -415,6 +514,6 @@ pub fn lambda(id: usize, params: Vec<String>, env: &Env) -> Value {
             entry_point: id,
             end_point: 0,
         },
-        captured: Arc::new(Mutex::new(env.clone())),
+        captured: env.capture(),
     }
 }

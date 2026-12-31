@@ -84,7 +84,15 @@ fn enumerate_top_level(label: &str) -> Result<Vec<*mut c_void>, String> {
 
 fn enumerate_children(label: &str, parent: *mut c_void) -> Result<Vec<*mut c_void>, String> {
     let mut windows: Vec<*mut c_void> = Vec::new();
-    // SAFETY: the callback only appends to `windows`, which outlives the call.
+    // `EnumChildWindows` returns zero both on failure and when the parent has
+    // no child windows; in the latter case `GetLastError` stays ERROR_SUCCESS.
+    // Clear any error left behind by an earlier call first so a zero return is
+    // only reported as a failure when this call actually set an error code.
+    // SAFETY: SetLastError accepts any value; the callback only appends to
+    // `windows`, which outlives the call.
+    unsafe {
+        ffi::SetLastError(0);
+    }
     let ok = unsafe {
         ffi::EnumChildWindows(
             parent,
@@ -93,7 +101,6 @@ fn enumerate_children(label: &str, parent: *mut c_void) -> Result<Vec<*mut c_voi
         )
     };
     if ok == 0 {
-        // EnumChildWindows returns zero only on failure; an empty child list still succeeds.
         let code = ffi::last_error();
         if code != 0 {
             return Err(ffi::error_with_code(label, code));

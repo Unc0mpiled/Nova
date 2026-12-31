@@ -15,9 +15,10 @@ The source-level types are:
 | `Bool` | `true` |
 | `List` | `[1, "two"]` |
 | `Dictionary` | `{"active": true}` |
+| `None` | `none` |
 
-The runtime also uses an internal `None` value for operations that produce no
-value. It is not currently a source literal.
+The `none` literal is the value used for operations that produce no value
+(for example `print` returns `none`).
 
 ## Current execution behavior
 

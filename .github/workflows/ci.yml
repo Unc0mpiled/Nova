@@ -22,10 +22,10 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Test
+      - name: Test (native backend)
         run: cargo test --locked
-      - name: Compare native programs with the legacy VM
-        run: cargo test --locked --features legacy-vm --test native_backend
+      - name: Test (legacy VM suites and native/VM comparison)
+        run: cargo test --locked --features legacy-vm
       - name: Run Clippy on Windows with legacy features
         if: runner.os == 'Windows'
         run: cargo clippy --all-targets --all-features --locked -- -D warnings

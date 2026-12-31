@@ -23,6 +23,7 @@ pub mod vm;
 /// Exposed to programs via `System.args()`.
 pub static PROGRAM_ARGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+pub mod github_release;
 pub mod native;
 mod operations;
 mod portable;

@@ -1,108 +1,15 @@
-//! Official update system.
+//! Install/rollback machinery for Nova updates.
 //!
 //! Design:
-//! - A versioned JSON manifest describes a release (version, channel, platform,
-//!   package URL + SHA-256, minimum updater version, notes). The manifest is
-//!   signed with Ed25519; the signature covers the manifest bytes with the
-//!   `signature` field blanked, so the signer and verifier share one canonical
-//!   serialization (`canonical_manifest_bytes`).
-//! - The updater verifies the manifest signature against a trusted public key
-//!   embedded in the build/config, downloads the package, verifies its SHA-256,
-//!   extracts it to a staging directory, and only then swaps it into the install
-//!   directory (backing up the old install first). Any failure rolls back.
-//! - No private signing key is ever embedded or shipped; the private key lives
-//!   only in the release signing environment. `sign_manifest_file` is provided
-//!   for the release tooling/tests and expects a private key from a secure
-//!   source (env/file), never from the distribution.
+//! - A release package (the Windows x64 zip) is extracted to a staging
+//!   directory and only then swapped into the install directory (backing up
+//!   the old install first). Any failure rolls back.
+//! - User data outside the install directory is never touched.
 //!
-//! This module has no Windows-specific code and is unit/integration testable
-//! against a local HTTP server with a throwaway dev keypair.
+//! Package checksums are verified by the GitHub Releases client
+//! (`nova::github_release`) against the release `SHA256SUMS`.
 
 use std::path::{Path, PathBuf};
-
-use serde::{Deserialize, Serialize};
-
-pub const MANIFEST_PRODUCT: &str = "Nova";
-
-/// A release manifest. `signature` is the hex Ed25519 signature over
-/// [`canonical_manifest_bytes`] (the same struct with `signature` empty).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Manifest {
-    pub product: String,
-    pub version: String,
-    pub channel: String,
-    pub platform: String,
-    pub minimum_updater_version: String,
-    pub release_date: String,
-    #[serde(default)]
-    pub release_notes: String,
-    pub package_url: String,
-    pub package_sha256: String,
-    #[serde(default)]
-    pub min_windows: Option<String>,
-    #[serde(default)]
-    pub signature: String,
-}
-
-/// Canonical bytes that are signed/verified: the manifest serialized compactly
-/// with the `signature` field empty. Field order is the struct declaration
-/// order, so both signer and verifier produce identical bytes.
-pub fn canonical_manifest_bytes(manifest: &Manifest) -> Result<Vec<u8>, String> {
-    let mut blank = manifest.clone();
-    blank.signature = String::new();
-    serde_json::to_vec(&blank).map_err(|e| format!("serialize manifest: {e}"))
-}
-
-/// Verify the manifest's Ed25519 signature against `public_key`.
-pub fn verify_manifest(manifest: &Manifest, public_key: &[u8; 32]) -> Result<(), String> {
-    use ed25519_dalek::VerifyingKey;
-    let vk = VerifyingKey::from_bytes(public_key).map_err(|_| "invalid public key".to_string())?;
-    let sig = ed25519_dalek::Signature::from_slice(
-        &hex::decode(&manifest.signature).map_err(|_| "signature is not hex".to_string())?,
-    )
-    .map_err(|_| "invalid signature encoding".to_string())?;
-    let bytes = canonical_manifest_bytes(manifest)?;
-    vk.verify_strict(&bytes, &sig)
-        .map(|_| ())
-        .map_err(|_| "manifest signature verification failed".to_string())
-}
-
-/// Sign a manifest (mutates `manifest.signature`) with `secret_key`.
-pub fn sign_manifest(manifest: &mut Manifest, secret_key: &[u8; 32]) -> Result<(), String> {
-    use ed25519_dalek::Signer;
-    let sk = ed25519_dalek::SigningKey::from_bytes(secret_key);
-    let bytes = canonical_manifest_bytes(manifest)?;
-    let sig = sk.sign(&bytes);
-    manifest.signature = hex::encode(sig.to_bytes());
-    Ok(())
-}
-
-/// Hex-encoded ed25519 public key -> raw 32 bytes.
-pub fn parse_public_key(hex_key: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_key).map_err(|e| format!("public key hex: {e}"))?;
-    if bytes.len() != 32 {
-        return Err("public key must be 32 bytes".into());
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&bytes);
-    Ok(out)
-}
-
-/// Hex-encoded ed25519 secret key (64 bytes: seed+pub, or 32-byte seed) -> signing key bytes.
-pub fn parse_secret_key(hex_key: &str) -> Result<[u8; 32], String> {
-    let bytes = hex::decode(hex_key).map_err(|e| format!("secret key hex: {e}"))?;
-    // Accept a 32-byte seed or a 64-byte (seed||pub) encoding.
-    let seed: &[u8] = if bytes.len() == 64 {
-        &bytes[..32]
-    } else if bytes.len() == 32 {
-        &bytes
-    } else {
-        return Err("secret key must be 32 or 64 bytes".into());
-    };
-    let mut out = [0u8; 32];
-    out.copy_from_slice(seed);
-    Ok(out)
-}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -118,33 +25,6 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
             "SHA-256 mismatch: expected {expected_hex}, got {actual}"
         ))
     }
-}
-
-/// Fetch the manifest from `url` and verify its signature.
-pub fn fetch_verified_manifest(url: &str, public_key: &[u8; 32]) -> Result<Manifest, String> {
-    let response = reqwest::blocking::get(url).map_err(|e| format!("GET {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("GET {url}: HTTP {}", response.status()));
-    }
-    let body = response
-        .bytes()
-        .map_err(|e| format!("read body {url}: {e}"))?;
-    let manifest: Manifest =
-        serde_json::from_slice(&body).map_err(|e| format!("parse manifest: {e}"))?;
-    verify_manifest(&manifest, public_key)?;
-    Ok(manifest)
-}
-
-/// Download `url` to bytes (used for the package).
-pub fn download(url: &str) -> Result<Vec<u8>, String> {
-    let response = reqwest::blocking::get(url).map_err(|e| format!("GET {url}: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("GET {url}: HTTP {}", response.status()));
-    }
-    response
-        .bytes()
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("read body {url}: {e}"))
 }
 
 /// Extract a ZIP into `dest` (created if needed), writing each entry.
@@ -381,67 +261,6 @@ pub fn apply_wait(install_dir: &Path, stage_dir: &Path) -> Result<String, String
     }
 }
 
-// ---- configuration -------------------------------------------------------
-
-pub struct UpdateConfig {
-    pub manifest_url: String,
-    pub public_key_hex: String,
-    pub channel: String,
-    pub install_dir: PathBuf,
-}
-
-impl UpdateConfig {
-    /// Load from environment overrides, falling back to defaults (no official
-    /// release source configured until a deploy provides one). This lets the
-    /// updater be tested against a local server and makes the update source
-    /// configurable without recompiling.
-    pub fn from_env() -> Result<Self, String> {
-        // Runtime env var wins; else the value baked in at build time (via
-        // build.rs); else the dev placeholder. Lets a released binary know its
-        // update endpoint/trust key while still allowing overrides.
-        let manifest_override = std::env::var_os("NOVA_UPDATE_MANIFEST_URL").is_some();
-        let pubkey_override = std::env::var_os("NOVA_UPDATE_PUBKEY").is_some();
-        let manifest_url = std::env::var("NOVA_UPDATE_MANIFEST_URL").unwrap_or_else(|_| {
-            option_env!("NOVA_UPDATE_MANIFEST_URL")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "https://OFFICIAL_RELEASE_URL/manifest.json".to_string())
-        });
-        let public_key_hex = std::env::var("NOVA_UPDATE_PUBKEY").unwrap_or_else(|_| {
-            option_env!("NOVA_UPDATE_PUBKEY")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "OFFICIAL_PUBLIC_KEY_PLACEHOLDER".to_string())
-        });
-        if !manifest_override
-            && !pubkey_override
-            && (manifest_url.contains("OFFICIAL_RELEASE_URL")
-                || public_key_hex == "OFFICIAL_PUBLIC_KEY_PLACEHOLDER")
-        {
-            return Err(
-                "update not configured: no manifest URL/public key baked in; \
-                 set NOVA_UPDATE_MANIFEST_URL/NOVA_UPDATE_PUBKEY or rebuild with them"
-                    .to_string(),
-            );
-        }
-        let channel = std::env::var("NOVA_UPDATE_CHANNEL")
-            .ok()
-            .filter(|c| c == "stable" || c == "dev")
-            .unwrap_or_else(saved_channel);
-        let install_dir = std::env::var("NOVA_UPDATE_INSTALL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| default_install_dir());
-        Ok(Self {
-            manifest_url,
-            public_key_hex,
-            channel,
-            install_dir,
-        })
-    }
-
-    pub fn public_key(&self) -> Result<[u8; 32], String> {
-        parse_public_key(&self.public_key_hex)
-    }
-}
-
 pub fn default_install_dir() -> PathBuf {
     // Same layout the installer uses: %LOCALAPPDATA%\Programs\Nova
     #[cfg(windows)]
@@ -451,107 +270,4 @@ pub fn default_install_dir() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-// ---- update channel (stable/dev) -------------------------------------------
-//
-// The channel is persisted outside the install directory (so updates never
-// clobber it) and can be inspected/changed via `nova update --channel`.
-
-pub fn user_config_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let p = PathBuf::from(local).join("Nova");
-            let _ = std::fs::create_dir_all(&p);
-            return p;
-        }
-    }
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let p = base.join(".nova");
-    let _ = std::fs::create_dir_all(&p);
-    p
-}
-
-fn channel_path() -> PathBuf {
-    user_config_dir().join("channel")
-}
-
-/// The persisted channel ("stable" or "dev"), defaulting to "stable".
-pub fn saved_channel() -> String {
-    std::fs::read_to_string(channel_path())
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s == "stable" || s == "dev")
-        .unwrap_or_else(|| "stable".to_string())
-}
-
-/// Set the update channel. Persists to the user config directory.
-pub fn set_channel(channel: &str) -> Result<(), String> {
-    if channel != "stable" && channel != "dev" {
-        return Err("channel must be 'stable' or 'dev'".to_string());
-    }
-    std::fs::write(channel_path(), channel).map_err(|e| format!("write channel: {e}"))?;
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-pub struct UpdateStatus {
-    pub installed_version: String,
-    pub available_version: String,
-    pub channel: String,
-    pub release_notes: String,
-    pub has_update: bool,
-    pub minimum_updater_version: String,
-}
-
-/// Check for an update (downloads nothing).
-pub fn check(config: &UpdateConfig, installed_version: &str) -> Result<UpdateStatus, String> {
-    let key = config.public_key()?;
-    let manifest = fetch_verified_manifest(&config.manifest_url, &key)?;
-    if manifest.product != MANIFEST_PRODUCT {
-        return Err(format!(
-            "manifest product is '{}', expected '{}'",
-            manifest.product, MANIFEST_PRODUCT
-        ));
-    }
-    // Channel filter: a stable client does not get dev-channel releases, and vice
-    // versa, unless the channel matches. If the manifest channel differs, treat
-    // as "not applicable" for this channel (has_update = false).
-    let channel_matches = manifest.channel == config.channel;
-    let newer = crate::version::compare(&manifest.version, installed_version).is_gt();
-    let updater_ok =
-        crate::version::compare(installed_version, &manifest.minimum_updater_version).is_ge();
-    Ok(UpdateStatus {
-        installed_version: installed_version.to_string(),
-        available_version: manifest.version.clone(),
-        channel: manifest.channel.clone(),
-        release_notes: manifest.release_notes.clone(),
-        has_update: channel_matches && newer && updater_ok,
-        minimum_updater_version: manifest.minimum_updater_version.clone(),
-    })
-}
-
-/// Download the package, verify its SHA-256, and extract to `stage_dir`.
-pub fn download_and_stage(manifest: &Manifest, stage_dir: &Path) -> Result<(), String> {
-    let bytes = download(&manifest.package_url)?;
-    verify_sha256(&bytes, &manifest.package_sha256)?;
-    let _ = std::fs::remove_dir_all(stage_dir);
-    extract_zip(&bytes, stage_dir)
-}
-
-/// Sign a manifest file (JSON) in place with a hex-encoded ed25519 secret key.
-/// Intended for release tooling/tests; the private key must come from a secure
-/// source and never ships with Nova.
-pub fn sign_manifest_file(manifest_path: &Path, secret_key_hex: &str) -> Result<(), String> {
-    let text = std::fs::read_to_string(manifest_path).map_err(|e| format!("read manifest: {e}"))?;
-    let mut manifest: Manifest =
-        serde_json::from_str(&text).map_err(|e| format!("parse manifest: {e}"))?;
-    let secret = parse_secret_key(secret_key_hex)?;
-    sign_manifest(&mut manifest, &secret)?;
-    let out =
-        serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
-    std::fs::write(manifest_path, out).map_err(|e| format!("write manifest: {e}"))
 }
